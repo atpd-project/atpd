@@ -81,12 +81,19 @@ notify_telegram() {
         msg+="🔗 https://github\.com/${repo_esc}/issues/${ISSUE}"
     fi
 
-    curl -s -X POST "https://api.telegram.org/bot${token}/sendMessage" \
+    # A chat notification must not turn a green build red (runner TLS to Telegram is flaky).
+    local rc=0
+    curl -sSf -o /dev/null --retry 3 --retry-all-errors --retry-delay 5 \
+        -X POST "https://api.telegram.org/bot${token}/sendMessage" \
         -d "chat_id=${chat_id}" \
         -d "text=${msg}" \
         -d "parse_mode=MarkdownV2" \
-        -d "disable_web_page_preview=true"
-    echo "  Telegram: sent"
+        -d "disable_web_page_preview=true" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "  Telegram: sent"
+    else
+        echo "::warning::Telegram notification failed (curl exit $rc)"
+    fi
 }
 
 notify_issue() {

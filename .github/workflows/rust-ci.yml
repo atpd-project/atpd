@@ -36,6 +36,9 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
+  # honk-core built from a release tag: release assets are Android/bionic only and cannot run here.
+  HONK_REPO: https://github.com/yapixel/honk.git
+  HONK_TAG: v0.1.0-beta.7
   # Same reF1nd build atpd's integration lane uses.
   SINGBOX_URL: https://github.com/reF1nd/sing-box-releases/releases/download/v1.14.0-reF1nd.1/sing-box-1.14.0-reF1nd.1-linux-arm64-glibc.tar.gz
   SINGBOX_FALLBACK_URL: https://github.com/reF1nd/sing-box-releases/releases/download/v1.14.0-reF1nd.1/sing-box-1.14.0-reF1nd.1-android-arm64.tar.gz
@@ -80,7 +83,7 @@ jobs:
 
   # ============================================================================
   # ARM64 lane (production target: Google Pixel / Android bionic)
-  # Repository Checks -> Sanitizer ARM64 -> Release ARM64 (glibc, integration binary) -> Integration ARM64
+  # Repository Checks -> Sanitizer ARM64 -> Release ARM64 (glibc, integration binary) -> Integration ARM64 (sing-box, honk)
   #                                      -> Release ARM64 (Android bionic, shipped binary)
   # ============================================================================
   sanitizer-arm64:
@@ -272,7 +275,7 @@ jobs:
 
   # Parity gate: atpd's root-level harnesses against the Rust binary.
   integration-arm64:
-    name: "Integration ARM64"
+    name: "Integration ARM64 (sing-box)"
     needs: [release-arm64]
     runs-on: ubuntu-24.04-arm
     steps:
@@ -328,12 +331,54 @@ jobs:
             echo '```' >> $GITHUB_STEP_SUMMARY
           fi
 
+  # honk-core lifecycle against the release binary. Built without `ebpf`, honk runs its
+  # datapath in mock mode, so no kernel 6.12+ is needed; the Clash API is real.
+  integration-honk-arm64:
+    name: "Integration ARM64 (honk)"
+    needs: [release-arm64]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Restore honk-core
+        id: honk-cache
+        uses: actions/cache@v5
+        with:
+          path: honk-bin/honk-core
+          key: honk-core-${{ env.HONK_TAG }}-clash-api-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build honk-core
+        if: steps.honk-cache.outputs.cache-hit != 'true'
+        run: |
+          git init -q honk-src
+          git -C honk-src fetch -q --depth 1 "$HONK_REPO" "refs/tags/$HONK_TAG"
+          git -C honk-src checkout -q FETCH_HEAD
+          cd honk-src
+          # Installs the toolchain pinned in honk's rust-toolchain.toml.
+          rustup toolchain install
+          cargo build --release --locked -p honk-core --no-default-features --features clash-api
+          mkdir -p ../honk-bin
+          cp target/release/honk-core ../honk-bin/honk-core
+
+      - name: Download Native Release Binary
+        uses: actions/download-artifact@v8
+        with:
+          name: atpd-native-arm64
+          path: build/bin
+
+      - name: Run honk Lifecycle Integration Test
+        run: |
+          chmod +x build/bin/atpd honk-bin/honk-core
+          honk-bin/honk-core --version
+          timeout 180s sudo -E bash .github/scripts/test_honk_lifecycle.sh build/bin/atpd honk-bin/honk-core
+
   # ============================================================================
   # Final CI Verdict
   # ============================================================================
   final-ci-verdict:
     name: "Final CI Verdict"
-    needs: [integration-arm64, release-arm64-bionic, repository-checks]
+    needs: [integration-arm64, integration-honk-arm64, release-arm64-bionic, repository-checks]
     runs-on: ubuntu-latest
     steps:
       - name: Output Release Gate Summary
@@ -345,8 +390,9 @@ jobs:
           echo "  [PASS] ARM64:"
           echo "         - Sanitizer ARM64: ASan, TSan (+ sing-box integration under ASan)"
           echo "         - Release ARM64: clippy, tests, integration test binary"
+          echo "         - Integration ARM64 (honk): lifecycle, Clash API, crash recovery"
           echo "         - Release ARM64 (Android bionic): NDK build, 16 KB alignment"
-          echo "         - Integration ARM64: Lifecycle, Crash Recovery, Config, Benchmark"
+          echo "         - Integration ARM64 (sing-box): Lifecycle, Crash Recovery, Config, Benchmark"
           echo "================================================================================"
 
   # ============================================================================
