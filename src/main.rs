@@ -366,8 +366,8 @@ fn main() {
             Ok(loaded) => {
                 config = loaded;
             }
-            Err(_) => {
-                eprintln!("Invalid configuration: {}", cfg_path.display());
+            Err(e) => {
+                eprintln!("Invalid configuration: {}: {}", cfg_path.display(), e);
                 std::process::exit(1);
             }
         }
@@ -384,8 +384,8 @@ fn main() {
             Ok(loaded) => {
                 config = loaded;
             }
-            Err(_) => {
-                eprintln!("Invalid configuration in {}", data_dir.display());
+            Err(e) => {
+                eprintln!("Invalid configuration in {}: {}", data_dir.display(), e);
                 std::process::exit(1);
             }
         }

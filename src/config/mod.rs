@@ -523,7 +523,8 @@ fn lex_dae(src: &str) -> Vec<(DaeTok, String)> {
 
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b' ' || b == b'\t' || b == b'\r' {
+        // Any ASCII whitespace (incl. \x0c): the atom loop below would otherwise make no progress.
+        if b.is_ascii_whitespace() && b != b'\n' {
             i += 1;
             continue;
         }
@@ -593,6 +594,10 @@ fn lex_dae(src: &str) -> Vec<(DaeTok, String)> {
                 break;
             }
             if c == b'/' && i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+                break;
+            }
+            // Unspaced `key:value` for the keys we read (values keep host:port intact).
+            if c == b':' && matches!(&src[start..i], "external_controller" | "secret") {
                 break;
             }
             // Stop at ':' when it acts as key:value separator (not inside host:port or scheme://)

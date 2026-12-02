@@ -34,13 +34,8 @@ pub fn service_args_custom_config_path(value: &str) -> Result<Option<String>, Su
         }
     }
 
-    Ok(custom.filter(|p| !p.is_empty()).or_else(|| {
-        // Handle bare `-c` / `--config` at end of SERVICE_ARGS by still suppressing default -c.
-        value
-            .split_ascii_whitespace()
-            .any(|t| t == "-c" || t == "-C" || t == "--config")
-            .then(String::new)
-    }))
+    // A bare trailing `-c` stays Some(""): it still suppresses the default -c.
+    Ok(custom)
 }
 
 pub fn service_args_have_custom_config(value: &str) -> Result<bool, SupervisorError> {
@@ -272,16 +267,6 @@ pub fn validate_process(pid: i32, expected_starttime: u64, bin_path: &str) -> bo
         let comm = comm_content.trim();
         if comm == "sing-box" || comm == "honk-core" {
             return true;
-        }
-        if let Some(bin_name) = Path::new(bin_path).file_name().and_then(|n| n.to_str()) {
-            // /proc/<pid>/comm is truncated to 15 bytes (TASK_COMM_LEN - 1).
-            let mut prefix_end = bin_name.len().min(15);
-            while !bin_name.is_char_boundary(prefix_end) {
-                prefix_end -= 1;
-            }
-            if comm == &bin_name[..prefix_end] {
-                return true;
-            }
         }
     }
 

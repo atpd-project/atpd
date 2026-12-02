@@ -186,32 +186,13 @@ impl ClashClient {
         Ok(ver.to_string())
     }
 
+    /// Liveness only: nothing renders memory/traffic/connection counts, and
+    /// `/connections` lists every connection, so it can exceed the 1 MiB cap.
     pub fn get_status(&self) -> Result<SingboxStatus, ClientError> {
-        let (_, body) = self.request("GET", "/connections", None)?;
-        let doc: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|e| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
-
-        let uplink_total = doc.get("uploadTotal").and_then(|v| v.as_i64()).unwrap_or(0);
-        let downlink_total = doc
-            .get("downloadTotal")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let memory = doc.get("memory").and_then(|v| v.as_u64()).unwrap_or(0);
-        let conns = doc
-            .get("connections")
-            .and_then(|v| v.as_array())
-            .map_or(0, |arr| arr.len().min(i32::MAX as usize) as i32);
-
+        self.health_check()?;
         Ok(SingboxStatus {
-            memory,
             goroutines: -1,
-            connections_in: 0,
-            connections_out: conns,
-            traffic_available: true,
-            uplink: 0,
-            downlink: 0,
-            uplink_total,
-            downlink_total,
+            ..Default::default()
         })
     }
 

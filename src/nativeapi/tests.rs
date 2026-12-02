@@ -1019,10 +1019,6 @@ fn test_clash_client_version_status_and_auth() {
             ("GET", "/version") => {
                 http_json_resp("200 OK", r#"{"version":"honk 0.2.0","premium":true}"#)
             }
-            ("GET", "/connections") => http_json_resp(
-                "200 OK",
-                r#"{"downloadTotal":1234,"uploadTotal":567,"connections":[{},{}],"memory":4096}"#,
-            ),
             ("GET", "/configs") => http_json_resp(
                 "200 OK",
                 r#"{"mode":"Rule","mode-list":["Rule","Global","Direct"]}"#,
@@ -1043,12 +1039,7 @@ fn test_clash_client_version_status_and_auth() {
 
     assert_eq!(client.get_version().expect("version"), "honk 0.2.0");
 
-    let status = client.get_status().expect("status");
-    assert_eq!(status.downlink_total, 1234);
-    assert_eq!(status.uplink_total, 567);
-    assert_eq!(status.connections_out, 2);
-    assert_eq!(status.memory, 4096);
-    assert!(status.traffic_available);
+    let status = client.get_status().expect("status via /version");
     assert_eq!(status.goroutines, -1);
 
     let modes = client.get_clash_mode_status().expect("configs");
@@ -1083,15 +1074,6 @@ fn test_clash_client_error_and_chunked_bounds() {
             out
         }
         "/configs" => http_json_resp("401 Unauthorized", r#"{"message":"Unauthorized"}"#),
-        "/connections" => {
-            let big = "a".repeat(1024 * 1024 + 64);
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                big.len(),
-                big
-            )
-            .into_bytes()
-        }
         _ => http_json_resp("404 Not Found", "{}"),
     }));
 
@@ -1102,7 +1084,20 @@ fn test_clash_client_error_and_chunked_bounds() {
         "honk chunked"
     );
     assert!(client.get_clash_mode_status().is_err());
-    assert!(client.get_status().is_err());
+
+    // Over the 1 MiB cap is rejected.
+    let big_srv = RawHttpServer::new(Arc::new(|_method, _path, _headers, _body| {
+        let big = "a".repeat(1024 * 1024 + 64);
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            big.len(),
+            big
+        )
+        .into_bytes()
+    }));
+    let big_client =
+        ClashClient::new("127.0.0.1", big_srv.port, "", Duration::from_secs(1)).expect("client");
+    assert!(big_client.get_status().is_err());
 }
 
 #[test]
@@ -1137,10 +1132,6 @@ fn test_honk_vpn_unsupported_mode_does_not_retry_forever() {
                 vc.fetch_add(1, Ordering::Relaxed);
                 http_json_resp("200 OK", r#"{"version":"honk 0.2.0"}"#)
             }
-            ("GET", "/connections") => http_json_resp(
-                "200 OK",
-                r#"{"downloadTotal":0,"uploadTotal":0,"connections":[],"memory":1024}"#,
-            ),
             ("GET", "/configs") => {
                 cc.fetch_add(1, Ordering::Relaxed);
                 http_json_resp(
@@ -1200,14 +1191,14 @@ fn test_honk_vpn_unsupported_mode_does_not_retry_forever() {
 
     api.shutdown();
 
-    // Every refresh_candidate calls /connections -> /version -> /configs once each.
-    // Only apply_vpn_mode calls /configs without calling /version, so (configs - versions)
+    // Every refresh_candidate calls /version twice (status probe + version) and /configs once.
+    // Only apply_vpn_mode calls /configs without /version, so (configs - versions / 2)
     // equals the exact number of apply_vpn_mode attempts (must be 1, never retried per tick).
     let total_versions = version_calls.load(Ordering::Relaxed);
     let total_configs = configs_calls.load(Ordering::Relaxed);
     assert!(total_versions >= 2);
     assert_eq!(
-        total_configs - total_versions,
+        total_configs - total_versions / 2,
         1,
         "unsupported mode should be attempted once (versions={}, configs={})",
         total_versions,

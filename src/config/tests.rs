@@ -725,3 +725,19 @@ experimental
     assert_eq!(cfg.api.port, 9190);
     assert_eq!(cfg.api.secret, "honk-sec");
 }
+
+#[test]
+fn test_honk_dae_bare_values_and_form_feed() {
+    let (dir, _guard) = create_temp_dir();
+    // \x0c used to spin the lexer forever; unspaced bare values used to be ignored.
+    let dae = "experimental {\x0c\n  clash_api {\n    external_controller:127.0.0.1:9191\n    secret:bare-sec\n  }\n}\n";
+    std::fs::write(dir.join("config.dae"), dae).expect("write dae");
+    let (conf_path, _cg) = create_temp_conf(&format!(
+        "DATA_DIR={}\nCORE_TYPE=honk\n",
+        dir.to_string_lossy()
+    ));
+    let cfg = load(&conf_path).expect("load dae");
+    assert_eq!(cfg.api.host, "127.0.0.1");
+    assert_eq!(cfg.api.port, 9191);
+    assert_eq!(cfg.api.secret, "bare-sec");
+}
