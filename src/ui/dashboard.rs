@@ -133,7 +133,7 @@ fn render_proxy<W: std::fmt::Write>(
 ) -> std::fmt::Result {
     ui.table_header("📦", "PROXY CORE")?;
     ui.table_row_color(
-        "STATUS",
+        "State",
         service_display_state(snapshot),
         service_display_color(snapshot),
     )?;
@@ -164,7 +164,6 @@ fn render_proxy<W: std::fmt::Write>(
     };
 
     ui.table_subrow_int("├─", "PID", snapshot.singbox_pid)?;
-    ui.table_subrow("├─", "State", service_display_state(snapshot))?;
     ui.table_subrow("├─", "Uptime", &uptime)?;
     ui.table_subrow("├─", "Memory", &rss)?;
     ui.table_subrow("├─", "Peak Memory", &hwm)?;
@@ -216,8 +215,12 @@ fn render_vpn<W: std::fmt::Write>(
         return Ok(());
     }
 
-    let emoji = ui.emoji_vpn(true);
-    ui.table_row_color(emoji, "CONNECTED", COLOR_GREEN)?;
+    let connected = if ui.emoji_enabled {
+        format!("CONNECTED {}", ui.emoji_vpn(true))
+    } else {
+        "CONNECTED".to_string()
+    };
+    ui.table_row_color("State", &connected, COLOR_GREEN)?;
     ui.table_subrow("├─", "Interface", iface)?;
     if snapshot.traffic_available {
         let rx = format_bytes(snapshot.vpn_rx_bytes);
@@ -239,7 +242,8 @@ fn render_system<W: std::fmt::Write>(
     let temperature = if snapshot.cpu_temperature_c < 0 {
         "N/A".to_string()
     } else {
-        format!("{}°C", snapshot.cpu_temperature_c)
+        let unit = if ui.emoji_enabled { "°C" } else { "C" };
+        format!("{}{}", snapshot.cpu_temperature_c, unit)
     };
     let kernel = if snapshot.kernel_release[0] != 0 {
         snapshot.kernel_release_str()
@@ -278,13 +282,9 @@ pub fn status_render_snapshot_width<W: std::fmt::Write>(
         "ATPD Status"
     })?;
     render_atpd(&mut ui, snapshot)?;
-    ui.blank()?;
     render_proxy(&mut ui, snapshot)?;
-    ui.blank()?;
     render_api(&mut ui, snapshot)?;
-    ui.blank()?;
     render_vpn(&mut ui, snapshot)?;
-    ui.blank()?;
     render_system(&mut ui, snapshot)?;
     Ok(())
 }
@@ -500,12 +500,13 @@ mod tests {
             );
             assert!(!narrow.contains(h), "narrow should not contain {}", h);
         }
-        assert!(narrow.contains("=== ATPD DAEMON ==="));
+        assert!(narrow.contains("ATPD DAEMON"));
         assert!(narrow.contains("State: STANDALONE / DIRECT"));
         assert!(narrow_emoji.contains("State: STANDALONE / DIRECT"));
         assert!(!narrow_emoji.contains('ℹ'));
         assert!(!narrow_emoji.contains("\x1b["));
-        assert!(narrow.contains("\n    Kernel: "));
+        assert!(narrow.contains("\n  |- Kernel: "));
+        assert!(narrow_emoji.contains("\n  ├─ Kernel: "));
         assert!(!narrow.contains("6.1.0-test-kernel-release"));
 
         let mut kernel_release = [0u8; 256];
@@ -633,5 +634,121 @@ mod tests {
         let summary = status_summary_to_string(&snapshot);
         assert!(summary.contains("honk:      RUNNING / healthy (PID: 2000)"));
         assert!(summary.contains("Data path: honk eBPF datapath"));
+    }
+
+    #[test]
+    fn test_status_render_responsive_widths() {
+        let mut kernel_release = [0u8; 256];
+        let krel = b"6.1.0-test";
+        kernel_release[..krel.len()].copy_from_slice(krel);
+
+        let mut tcp_congestion = [0u8; 32];
+        let cong = b"bbr";
+        tcp_congestion[..cong.len()].copy_from_slice(cong);
+
+        let mut default_qdisc = [0u8; 32];
+        let qdisc = b"fq";
+        default_qdisc[..qdisc.len()].copy_from_slice(qdisc);
+
+        let mut vpn = StatusSnapshot::default().vpn;
+        vpn.state = crate::context::VpnState::Ready;
+        vpn.iface[..5].copy_from_slice(b"tun0\0");
+        let snapshot = StatusSnapshot {
+            vpn,
+            traffic_available: true,
+            vpn_rx_bytes: 123_456_789,
+            vpn_tx_bytes: 987_654_321,
+            emoji_enabled: true,
+            daemon_running: true,
+            api_port: 9080,
+            kernel_release,
+            tcp_congestion,
+            default_qdisc,
+            atpd_pid: 1234,
+            atpd_uptime_sec: 120,
+            atpd_fd_count: 5,
+            atpd_thread_count: 3,
+            atpd_rss_kb: 2048,
+            atpd_hwm_kb: 4096,
+            singbox_pid: 5678,
+            singbox_state: ServiceState::Running,
+            singbox_healthy: true,
+            singbox_uptime_sec: 100,
+            cpu_temperature_c: 42,
+            ..Default::default()
+        };
+
+        for (no_color, emoji) in [(false, true), (true, true), (true, false)] {
+            let snapshot = StatusSnapshot {
+                emoji_enabled: emoji,
+                ..snapshot
+            };
+            for width in [30, 45, 60, 80, 120, 200] {
+                let rendered = status_render_to_string(&snapshot, width, no_color);
+                assert!(!rendered.is_empty());
+                assert!(rendered.contains("CONNECTED"));
+                if !emoji {
+                    assert!(
+                        rendered.is_ascii(),
+                        "non-ASCII output with emoji off: {}",
+                        rendered
+                    );
+                }
+                if no_color {
+                    assert!(!rendered.contains("\x1b["));
+                }
+                for line in rendered.lines() {
+                    // Strip ANSI escape codes to measure visible length
+                    let visible: String = {
+                        let mut in_esc = false;
+                        line.chars()
+                            .filter(|c| {
+                                if *c == '\x1b' {
+                                    in_esc = true;
+                                    false
+                                } else if in_esc {
+                                    if *c == 'm' {
+                                        in_esc = false;
+                                    }
+                                    false
+                                } else {
+                                    true
+                                }
+                            })
+                            .collect()
+                    };
+                    let display_w = crate::ui::str_display_width(&visible);
+                    assert!(
+                        display_w <= width,
+                        "Line '{}' display width {} exceeds max_allowed {} at width {}",
+                        visible,
+                        display_w,
+                        width,
+                        width
+                    );
+                    if visible.starts_with('━') || visible.starts_with("==") {
+                        let expected = if width < 60 { width } else { width.min(90) };
+                        assert_eq!(display_w, expected, "title rule '{}' at {}", visible, width);
+                    }
+                    if width >= 60
+                        && (visible.contains('─') || visible.contains("--"))
+                        && !visible.starts_with("  ")
+                    {
+                        assert_eq!(
+                            display_w,
+                            width.min(90),
+                            "section header '{}' at {}",
+                            visible,
+                            width
+                        );
+                    }
+                }
+                assert!(
+                    !rendered.contains("\n\n\n"),
+                    "double blank line at width {}",
+                    width
+                );
+            }
+        }
     }
 }
