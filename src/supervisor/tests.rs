@@ -632,7 +632,8 @@ fn test_supervisor_repeated_crashes_circuit_breaker_open() {
 // Mirrors tests/test_singbox_lifecycle.sh: (d) stop on a script that traps and ignores SIGTERM escalates to SIGKILL within the configured stop timeout
 #[test]
 fn test_supervisor_stop_sigterm_escalation_to_sigkill() {
-    let script = "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 1; done\n";
+    // `trapped` marks that SIGTERM is ignored; stopping earlier kills sh before the trap.
+    let script = "#!/bin/sh\ntrap '' TERM\n: > trapped\nwhile true; do sleep 1; done\n";
     let mut cfg = Config::default();
     let env = TestEnv::new(script);
     cfg.core.data_dir = env.dir.to_string_lossy().to_string();
@@ -647,6 +648,14 @@ fn test_supervisor_stop_sigterm_escalation_to_sigkill() {
     let mut supervisor = Supervisor::new(&cfg).expect("create supervisor");
     supervisor.start(&mut reactor).expect("start supervisor");
     let child_pid = supervisor.child_pid.expect("spawned pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !env.dir.join("trapped").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child never installed TERM trap"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 
     let start = std::time::Instant::now();
     supervisor.stop(&mut reactor).expect("stop supervisor");
