@@ -81,6 +81,7 @@ impl NativeApiSnapshot {
 pub struct StatusSnapshot {
     pub collected_at_ms: u64,
     pub emoji_enabled: bool,
+    pub core_type: crate::config::ResolvedCore,
     pub daemon_running: bool,
     pub api_port: i32,
     pub kernel_release: [u8; 256],
@@ -117,6 +118,7 @@ impl Default for StatusSnapshot {
         Self {
             collected_at_ms: 0,
             emoji_enabled: true,
+            core_type: crate::config::ResolvedCore::SingBox,
             daemon_running: false,
             api_port: crate::config::DEFAULT_API_PORT,
             kernel_release: [0; 256],
@@ -419,15 +421,17 @@ pub fn collect(
     api: &crate::nativeapi::ApiSnapshot,
     vpn: &crate::context::VpnSnapshot,
 ) -> StatusSnapshot {
+    let core_type = cfg.resolved_core();
     let mut out = StatusSnapshot {
         collected_at_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64),
         emoji_enabled: cfg.core.ui_emoji_enabled,
+        core_type,
         api_port: if cfg.api.port > 0 {
             cfg.api.port
         } else {
-            crate::config::DEFAULT_API_PORT
+            core_type.default_api_port()
         },
         ..Default::default()
     };
@@ -565,5 +569,32 @@ mod tests {
         assert_eq!(get_process_cpu_percent(-1), 0.0);
         assert_eq!(read_process_memory(-1), (-1, -1));
         assert!(read_interface_traffic("").is_none());
+    }
+
+    #[test]
+    fn test_status_collect_honk_core_defaults() {
+        let mut cfg = crate::config::Config::default();
+        cfg.core.core_type = crate::config::CoreType::Honk;
+        cfg.api.port = 0;
+        let supervisor = SupervisorSnapshot {
+            child_pid: None,
+            state: crate::supervisor::ServiceState::Stopped,
+            healthy: false,
+            start_time: 0,
+        };
+        let api = crate::nativeapi::ApiSnapshot::default();
+        let vpn = crate::context::VpnSnapshot {
+            state: crate::context::VpnState::Idle,
+            if_id: 0,
+            iface: [0; 32],
+            changed_at: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            transitions: 0,
+        };
+        let snapshot = collect(&cfg, &supervisor, &api, &vpn);
+        assert_eq!(snapshot.core_type, crate::config::ResolvedCore::Honk);
+        assert_eq!(snapshot.api_port, crate::config::DEFAULT_HONK_API_PORT);
     }
 }

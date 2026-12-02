@@ -220,6 +220,17 @@ fn parse_key_value(spec: &ConfigKeySpec, k: &str, v: &str, cfg: &mut Config) -> 
                     }
                     cfg.core.tcp_congestion = trimmed.to_string();
                 }
+                "CORE_TYPE" => {
+                    if v.eq_ignore_ascii_case("auto") {
+                        cfg.core.core_type = crate::config::CoreType::Auto;
+                    } else if v.eq_ignore_ascii_case("sing-box") {
+                        cfg.core.core_type = crate::config::CoreType::SingBox;
+                    } else if v.eq_ignore_ascii_case("honk") {
+                        cfg.core.core_type = crate::config::CoreType::Honk;
+                    } else {
+                        return Err(());
+                    }
+                }
                 "CORE_USER_GROUP" => {
                     let (user, group) = match v.split_once(':') {
                         Some(p) => p,

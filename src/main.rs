@@ -38,18 +38,19 @@ fn preflight_startup(config: &Config) -> i32 {
         }
     };
 
+    let core_name = supervisor.core.display_name();
     println!(
-        "Checking sing-box configuration (binary: {}, config: {})...",
-        supervisor.bin_path, supervisor.conf_path
+        "Checking {} configuration (binary: {}, config: {})...",
+        core_name, supervisor.bin_path, supervisor.conf_path
     );
 
     if supervisor.validate_config().is_err() {
-        println!("sing-box configuration check: FAIL");
-        eprintln!("Error: sing-box configuration validation failed");
+        println!("{} configuration check: FAIL", core_name);
+        eprintln!("Error: {} configuration validation failed", core_name);
         return 1;
     }
 
-    println!("sing-box configuration check: PASS");
+    println!("{} configuration check: PASS", core_name);
     0
 }
 
@@ -365,14 +366,29 @@ fn main() {
             Ok(loaded) => {
                 config = loaded;
             }
-            Err(_) => {
-                eprintln!("Invalid configuration: {}", cfg_path.display());
+            Err(e) => {
+                eprintln!("Invalid configuration: {}: {}", cfg_path.display(), e);
                 std::process::exit(1);
             }
         }
     } else if is_explicit {
         eprintln!("Cannot read configuration: {}", cfg_path.display());
         std::process::exit(1);
+    } else {
+        let data_dir = if !config.core.data_dir.is_empty() {
+            PathBuf::from(&config.core.data_dir)
+        } else {
+            PathBuf::from(".")
+        };
+        match Config::load_optional_in_dir(&cfg_path, &data_dir) {
+            Ok(loaded) => {
+                config = loaded;
+            }
+            Err(e) => {
+                eprintln!("Invalid configuration in {}: {}", data_dir.display(), e);
+                std::process::exit(1);
+            }
+        }
     }
 
     let exit_code = match opts.command {

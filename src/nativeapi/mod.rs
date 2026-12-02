@@ -2,6 +2,7 @@
 //!
 //! Mirrors `src/singbox_api.c`, `include/singbox_api.h`, `src/api.c`, and `include/api.h`.
 
+pub mod clash;
 pub mod client;
 pub mod proto;
 pub mod status;
@@ -9,10 +10,11 @@ pub mod status;
 #[cfg(test)]
 mod tests;
 
+pub use clash::ClashClient;
 pub use client::{Client, ClientError};
 pub use status::{ApiSnapshot, SingboxClashModeStatus, SingboxStatus};
 
-use crate::config::Config;
+use crate::config::{Config, ResolvedCore};
 use crate::context::{VpnChange, VpnState};
 use crate::reactor::Waker;
 use std::io;
@@ -52,6 +54,75 @@ struct VpnRequest {
     fallback_mode: String,
 }
 
+#[derive(Debug, Clone)]
+pub enum ApiClient {
+    SingBox(Client),
+    Honk(ClashClient),
+}
+
+impl ApiClient {
+    pub fn from_config_with_timeout(cfg: &Config, timeout: Duration) -> Result<Self, ClientError> {
+        let port = if cfg.api.port > 0 {
+            cfg.api.port as u16
+        } else {
+            cfg.resolved_core().default_api_port() as u16
+        };
+        match cfg.resolved_core() {
+            ResolvedCore::SingBox => Ok(Self::SingBox(Client::new(
+                &cfg.api.host,
+                port,
+                &cfg.api.secret,
+                timeout,
+            )?)),
+            ResolvedCore::Honk => Ok(Self::Honk(ClashClient::new(
+                &cfg.api.host,
+                port,
+                &cfg.api.secret,
+                timeout,
+            )?)),
+        }
+    }
+
+    pub fn from_config(cfg: &Config) -> Result<Self, ClientError> {
+        Self::from_config_with_timeout(cfg, Duration::from_secs(client::DEFAULT_API_TIMEOUT_SEC))
+    }
+
+    pub fn api_ready(&self) -> bool {
+        match self {
+            ApiClient::SingBox(c) => c.get_status().is_ok(),
+            ApiClient::Honk(c) => c.health_check().is_ok(),
+        }
+    }
+
+    pub fn get_status(&self) -> Result<SingboxStatus, ClientError> {
+        match self {
+            ApiClient::SingBox(c) => c.get_status(),
+            ApiClient::Honk(c) => c.get_status(),
+        }
+    }
+
+    pub fn get_version(&self) -> Result<String, ClientError> {
+        match self {
+            ApiClient::SingBox(c) => c.get_version(),
+            ApiClient::Honk(c) => c.get_version(),
+        }
+    }
+
+    pub fn get_clash_mode_status(&self) -> Result<SingboxClashModeStatus, ClientError> {
+        match self {
+            ApiClient::SingBox(c) => c.get_clash_mode_status(),
+            ApiClient::Honk(c) => c.get_clash_mode_status(),
+        }
+    }
+
+    pub fn set_clash_mode(&self, mode: &str) -> Result<(), ClientError> {
+        match self {
+            ApiClient::SingBox(c) => c.set_clash_mode(mode),
+            ApiClient::Honk(c) => c.set_clash_mode(mode),
+        }
+    }
+}
+
 /// Dispatcher and controller handle owned by the reactor thread.
 /// Mirrors `api_ctx_t` from `src/api.c`.
 pub struct ApiHandle {
@@ -67,13 +138,23 @@ impl ApiHandle {
     /// Initialize API controller and spawn the dedicated network refresh worker thread.
     /// Signals are blocked around the spawn so the worker does not intercept reactor signals.
     pub fn new(config: &Config, waker: Waker) -> io::Result<Self> {
-        let client = Client::from_config(config)
+        let client = ApiClient::from_config(config)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        Self::new_with_client(config, client, waker)
+        Self::new_with_api_client(config, client, waker)
     }
 
-    /// Initialize API controller with an explicit `Client` instance.
+    /// Initialize API controller with an explicit sing-box `Client` instance.
+    #[allow(dead_code)]
     pub fn new_with_client(config: &Config, client: Client, waker: Waker) -> io::Result<Self> {
+        Self::new_with_api_client(config, ApiClient::SingBox(client), waker)
+    }
+
+    /// Initialize API controller with an explicit `ApiClient` instance.
+    pub fn new_with_api_client(
+        config: &Config,
+        client: ApiClient,
+        waker: Waker,
+    ) -> io::Result<Self> {
         let (tx_candidate, rx_candidate) = std::sync::mpsc::channel();
         let (tx_request, rx_request) = std::sync::mpsc::channel();
 
@@ -197,30 +278,24 @@ impl Drop for ApiHandle {
 }
 
 /// Small probes struct implementing `crate::supervisor::Probes`.
-/// - `api_ready`: runs a status probe against sing-box with 1s timeout.
+/// - `api_ready`: runs a status/version probe against the proxy core with 1s timeout.
 /// - `api_healthy`: checks snapshot validity and freshness.
 pub struct ApiProbes<'a> {
-    client: Client,
+    client: ApiClient,
     api: &'a ApiHandle,
 }
 
 impl<'a> ApiProbes<'a> {
     pub fn new(api: &'a ApiHandle) -> Result<Self, ClientError> {
-        let client = Client::new(
-            &api.config().api.host,
-            api.config().api.port as u16,
-            &api.config().api.secret,
-            Duration::from_secs(1),
-        )?;
+        let client = ApiClient::from_config_with_timeout(api.config(), Duration::from_secs(1))?;
         Ok(Self { client, api })
     }
 }
 
 impl<'a> crate::supervisor::Probes for ApiProbes<'a> {
-    /// Probe native API readiness via SubscribeStatus with 1s timeout.
-    /// Mirrors `service_probe_native_api` in `src/service.c`.
+    /// Probe API readiness with 1s timeout.
     fn api_ready(&mut self) -> bool {
-        self.client.get_status().is_ok()
+        self.client.api_ready()
     }
 
     /// Check service health against latest published snapshot.
@@ -254,7 +329,7 @@ fn spawn_worker(
     rx: std::sync::mpsc::Receiver<WorkerRequest>,
     tx: std::sync::mpsc::Sender<ApiSnapshotCandidate>,
     waker: Waker,
-    client: Client,
+    client: ApiClient,
 ) -> io::Result<std::thread::JoinHandle<()>> {
     let mut all_signals = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
     // SAFETY: sigfillset fills all_signals to block all signals in worker thread.
@@ -312,7 +387,7 @@ fn worker_loop(
     rx: std::sync::mpsc::Receiver<WorkerRequest>,
     tx: std::sync::mpsc::Sender<ApiSnapshotCandidate>,
     waker: Waker,
-    client: Client,
+    client: ApiClient,
 ) {
     let mut default_mode: Option<String> = None;
     let mut pending_vpn: Option<VpnRequest> = None;
@@ -327,11 +402,13 @@ fn worker_loop(
             }
         }
 
-        // Apply VPN request if pending. If it fails, keep it in pending_vpn to retry next round.
+        // Apply VPN request if pending. Retry only on transient errors, not unsupported modes.
         if let Some(req) = pending_vpn.as_ref() {
-            let ok = apply_vpn_mode(&client, &mut default_mode, req);
-            if ok {
-                pending_vpn = None;
+            match apply_vpn_mode(&client, &mut default_mode, req) {
+                VpnSyncOutcome::Applied | VpnSyncOutcome::UnsupportedMode => {
+                    pending_vpn = None;
+                }
+                VpnSyncOutcome::RetryLater => {}
             }
         }
 
@@ -363,7 +440,7 @@ fn worker_loop(
     }
 }
 
-fn refresh_candidate(client: &Client, err: &mut String) -> ApiSnapshotCandidate {
+fn refresh_candidate(client: &ApiClient, err: &mut String) -> ApiSnapshotCandidate {
     let mut next = ApiSnapshotCandidate::default();
     match client.get_status() {
         Ok(status) => {
@@ -396,23 +473,29 @@ fn refresh_candidate(client: &Client, err: &mut String) -> ApiSnapshotCandidate 
     next
 }
 
+enum VpnSyncOutcome {
+    Applied,
+    RetryLater,
+    UnsupportedMode,
+}
+
 fn apply_vpn_mode(
-    client: &Client,
+    client: &ApiClient,
     default_mode: &mut Option<String>,
     request: &VpnRequest,
-) -> bool {
+) -> VpnSyncOutcome {
     let status = match client.get_clash_mode_status() {
         Ok(s) => s,
         Err(_) => {
             crate::log_warn!("Native API: Clash mode service unavailable during VPN sync");
-            return false;
+            return VpnSyncOutcome::RetryLater;
         }
     };
 
     if request.state == VpnState::Idle {
         let saved = match default_mode.as_ref() {
             Some(m) if !m.is_empty() => m.clone(),
-            _ => return true,
+            _ => return VpnSyncOutcome::Applied,
         };
 
         let mut restore_mode = saved.as_str();
@@ -423,7 +506,8 @@ fn apply_vpn_mode(
                     restore_mode,
                     request.fallback_mode
                 );
-                return false;
+                *default_mode = None;
+                return VpnSyncOutcome::UnsupportedMode;
             }
             restore_mode = &request.fallback_mode;
         }
@@ -439,7 +523,7 @@ fn apply_vpn_mode(
                     restore_mode,
                     e
                 );
-                return false;
+                return VpnSyncOutcome::RetryLater;
             }
         }
 
@@ -448,16 +532,16 @@ fn apply_vpn_mode(
             restore_mode
         );
         *default_mode = None;
-        return true;
+        return VpnSyncOutcome::Applied;
     }
 
     // State is Ready
     if !is_clash_mode_supported(&status, &request.target_mode) {
         crate::log_warn!(
-            "Native API: Target Clash mode '{}' is not present in sing-box mode list",
+            "Native API: Target Clash mode '{}' is not present in core mode list",
             request.target_mode
         );
-        return false;
+        return VpnSyncOutcome::UnsupportedMode;
     }
 
     let target_match =
@@ -472,7 +556,7 @@ fn apply_vpn_mode(
     }
 
     if status.current_mode == target_match {
-        return true;
+        return VpnSyncOutcome::Applied;
     }
 
     if let Err(e) = client.set_clash_mode(target_match) {
@@ -481,7 +565,7 @@ fn apply_vpn_mode(
             target_match,
             e
         );
-        return false;
+        return VpnSyncOutcome::RetryLater;
     }
 
     crate::log_info!(
@@ -489,5 +573,5 @@ fn apply_vpn_mode(
         target_match,
         default_mode.as_deref().unwrap_or(&request.fallback_mode)
     );
-    true
+    VpnSyncOutcome::Applied
 }

@@ -3,6 +3,7 @@
 //! Mirrors `src/status_render.c` as pure string builders.
 //! Produces byte-identical output to C for the same snapshot and terminal parameters.
 
+use crate::config::ResolvedCore;
 use crate::status::StatusSnapshot;
 use crate::supervisor::ServiceState;
 use crate::ui::{UiRenderCtx, COLOR_GREEN, COLOR_RED, COLOR_YELLOW};
@@ -151,7 +152,7 @@ fn render_proxy<W: std::fmt::Write>(
     };
     let threads = format_int(snapshot.singbox_thread_count);
     let fds = format_int(snapshot.singbox_fd_count);
-    let goroutines = if snapshot.native_api.valid {
+    let goroutines = if snapshot.native_api.valid && snapshot.native_api.status.goroutines >= 0 {
         snapshot.native_api.status.goroutines.to_string()
     } else {
         "N/A".to_string()
@@ -179,7 +180,11 @@ fn render_api<W: std::fmt::Write>(
     ui: &mut UiRenderCtx<W>,
     snapshot: &StatusSnapshot,
 ) -> std::fmt::Result {
-    let api = format!("Native API (Port {})", snapshot.api_port);
+    let api_label = match snapshot.core_type {
+        ResolvedCore::SingBox => "Native API",
+        ResolvedCore::Honk => "Clash API",
+    };
+    let api = format!("{} (Port {})", api_label, snapshot.api_port);
     let clash_mode = if snapshot.native_api.clash_mode_valid {
         snapshot.native_api.clash_mode_str()
     } else {
@@ -314,7 +319,11 @@ pub fn status_render_summary<W: std::fmt::Write>(
     }
     writeln!(out, ", uptime {}, RSS {}", atpd_uptime, atpd_rss)?;
 
-    write!(out, "  sing-box:  {}", service_display_state(snapshot))?;
+    let (core_label, datapath_label) = match snapshot.core_type {
+        ResolvedCore::SingBox => ("sing-box:", "sing-box ebpf inbound"),
+        ResolvedCore::Honk => ("honk:    ", "honk eBPF datapath"),
+    };
+    write!(out, "  {}  {}", core_label, service_display_state(snapshot))?;
     if snapshot.singbox_pid > 0 {
         write!(out, " (PID: {})", snapshot.singbox_pid)?;
     }
@@ -335,7 +344,7 @@ pub fn status_render_summary<W: std::fmt::Write>(
             writeln!(out, "  TCP Cong:  {}", cong)?;
         }
     }
-    writeln!(out, "  Data path: sing-box ebpf inbound")?;
+    writeln!(out, "  Data path: {}", datapath_label)?;
     Ok(())
 }
 
@@ -597,6 +606,34 @@ mod tests {
 
         let summary_no_qdisc = status_summary_to_string(&snapshot_no_qdisc);
         assert!(summary_no_qdisc.contains("TCP Cong:  bbr3\n"));
+    }
+
+    #[test]
+    fn test_status_render_honk_core() {
+        let mut snapshot = StatusSnapshot {
+            emoji_enabled: false,
+            core_type: crate::config::ResolvedCore::Honk,
+            daemon_running: true,
+            api_port: 9090,
+            atpd_pid: 1000,
+            singbox_pid: 2000,
+            singbox_state: ServiceState::Running,
+            singbox_healthy: true,
+            ..Default::default()
+        };
+        snapshot.native_api.valid = true;
+        snapshot.native_api.status.goroutines = -1;
+        snapshot.native_api.version_valid = true;
+        snapshot.native_api.version[..10].copy_from_slice(b"honk 0.2.0");
+
+        let rendered = status_render_to_string(&snapshot, 0, true);
+        assert!(rendered.contains("Clash API (Port 9090)"));
+        assert!(rendered.contains("honk 0.2.0"));
+        assert!(rendered.contains("N/A"));
+
+        let summary = status_summary_to_string(&snapshot);
+        assert!(summary.contains("honk:      RUNNING / healthy (PID: 2000)"));
+        assert!(summary.contains("Data path: honk eBPF datapath"));
     }
 
     #[test]

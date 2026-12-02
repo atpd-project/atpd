@@ -135,12 +135,15 @@ The boot script from the C version works unchanged with the Rust binary. Copy [`
 ### `atp.conf` (optional)
 
 ```ini
-# sing-box user and group
+# Proxy core: auto (default), sing-box, or honk
+# CORE_TYPE="auto"
+
+# Core user and group
 CORE_USER_GROUP="root:net_admin"
 
 LOG_TIMESTAMP=1
 
-# Native API connection (auto-detected from config.json if not set)
+# API connection (auto-detected from config.json for sing-box, or config.dae clash_api for honk)
 # API_HOST="127.0.0.1"
 # API_PORT=9080
 # API_SECRET=""
@@ -193,6 +196,10 @@ Older key names (`WORK_DIR`, `CLASH_SECRET`, `VPN_AUTO_CLASH_MODE`, `VPN_CLASH_M
 `services[].type: "api"` exposes the Native API that `atpd` uses for health checks, status and Clash mode control. The empty `experimental.clash_api` object enables sing-box's mode engine. On Android, `include_package` / `exclude_package` can be added to the eBPF inbound.
 
 When a supported VPN interface (`ipsecN`, `tunN`, `wgN`, `warpN`, `tailscaleN`) comes up, `atpd` checks that `VPN_TARGET_MODE` is one of sing-box's modes, saves the current mode and switches to the target. When the VPN goes down, it restores the saved mode (or `VPN_FALLBACK_MODE`).
+
+### `config.dae` (honk)
+
+Place `honk-core` at `bin/honk-core` and its dae-syntax config at `config.dae` (or set `CORE_TYPE="honk"`). `atpd` launches `honk-core -c <data_dir>/config.dae` and connects to `experimental.clash_api` (default port `9090`) for health checks, status metrics, and Clash mode switching (`Rule` / `Global` / `Direct`).
 
 ---
 

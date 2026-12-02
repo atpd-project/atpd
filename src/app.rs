@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use crate::cli::{CliOptions, Verbosity};
-use crate::config::{Config, ReloadChanges};
+use crate::config::{Config, ReloadChanges, ResolvedCore};
 use crate::context::{AtpdContext, RuntimeState};
 use crate::ipc::{IpcRequest, IpcServer};
 use crate::logger::{self, LogLevel};
@@ -211,17 +211,21 @@ impl App {
         };
 
         if let Err(e) = self.supervisor.wait_ready(&mut self.reactor, &mut probes) {
-            crate::log_error!("sing-box failed to reach READY");
+            crate::log_error!(
+                "{} failed to reach READY",
+                self.supervisor.core.display_name()
+            );
             self.notify_startup(1);
             let _ = self.context.runtime_state_transition(RuntimeState::Failed);
             self.teardown();
             return Err(io::Error::other(e.to_string()));
         }
 
-        // Reconcile an already-present VPN after sing-box has reached READY.
+        // Reconcile an already-present VPN after core has reached READY.
         self.netlink.refresh_state(&mut self.reactor);
 
-        if let Err(e) = crate::netlink::leak_guard::apply_ipv6_leak_guard_from_config_file(
+        if let Err(e) = crate::netlink::leak_guard::apply_ipv6_leak_guard_for_core(
+            self.supervisor.core,
             &self.supervisor.conf_path,
         ) {
             crate::log_error!("IPv6 leak guard apply failed: {}", e);
@@ -242,7 +246,11 @@ impl App {
             return Err(io::Error::other("Failed to publish RUNNING state"));
         }
 
-        crate::log_info!("ATPD control plane active; sing-box owns the ebpf-in datapath");
+        let datapath_desc = match self.supervisor.core {
+            ResolvedCore::SingBox => "sing-box owns the ebpf-in datapath",
+            ResolvedCore::Honk => "honk owns the eBPF datapath",
+        };
+        crate::log_info!("ATPD control plane active; {}", datapath_desc);
         crate::log_info!("ATPD control-plane Reactor running, entering event loop");
         self.notify_startup(0);
         Ok(())
@@ -310,9 +318,12 @@ impl App {
                             for change in changes {
                                 self.api.on_vpn_change(change);
                             }
-                            if let Err(e) = crate::netlink::leak_guard::reconcile_ipv6_leak_guard(
-                                &self.supervisor.conf_path,
-                            ) {
+                            if let Err(e) =
+                                crate::netlink::leak_guard::reconcile_ipv6_leak_guard_for_core(
+                                    self.supervisor.core,
+                                    &self.supervisor.conf_path,
+                                )
+                            {
                                 crate::log_warn!("IPv6 leak guard reconcile failed: {}", e);
                             }
                             handled = true;
@@ -416,7 +427,8 @@ impl App {
         self.supervisor.apply_config(&mut self.reactor, &candidate);
         self.netlink.apply_vpn_bypass_config(&candidate);
         crate::utils::time::atp_timezone_init();
-        if let Err(e) = crate::netlink::leak_guard::apply_ipv6_leak_guard_from_config_file(
+        if let Err(e) = crate::netlink::leak_guard::apply_ipv6_leak_guard_for_core(
+            self.supervisor.core,
             &self.supervisor.conf_path,
         ) {
             crate::log_error!("IPv6 leak guard apply failed: {}", e);
@@ -458,7 +470,9 @@ impl App {
         crate::log_info!("Reactor exited, cleaning up...");
         self.ipc.cleanup(&mut self.reactor);
         let _ = self.supervisor.stop(&mut self.reactor);
-        let _ = crate::netlink::leak_guard::cleanup_ipv6_leak_guard();
+        if self.supervisor.core == ResolvedCore::SingBox {
+            let _ = crate::netlink::leak_guard::cleanup_ipv6_leak_guard();
+        }
         self.api.shutdown();
         self.netlink.close(&mut self.reactor);
 

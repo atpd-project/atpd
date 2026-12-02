@@ -10,6 +10,7 @@ pub const ATP_MAX_VPN_BYPASS_ROUTES: usize = 16;
 pub const AF_INET: i32 = 2;
 pub const AF_INET6: i32 = 10;
 pub const DEFAULT_API_PORT: i32 = 9080;
+pub const DEFAULT_HONK_API_PORT: i32 = 9090;
 pub const DEFAULT_API_HOST: &str = "127.0.0.1";
 pub const ATP_RUN_DIR: &str = "run";
 pub const ATP_PID_FILE: &str = "run/atpd.pid";
@@ -22,8 +23,47 @@ pub struct VpnBypassRoute {
     pub prefix_len: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoreType {
+    #[default]
+    Auto,
+    SingBox,
+    Honk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResolvedCore {
+    #[default]
+    SingBox,
+    Honk,
+}
+
+impl ResolvedCore {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ResolvedCore::SingBox => "sing-box",
+            ResolvedCore::Honk => "honk",
+        }
+    }
+
+    pub fn bin_name(self) -> &'static str {
+        match self {
+            ResolvedCore::SingBox => "sing-box",
+            ResolvedCore::Honk => "honk-core",
+        }
+    }
+
+    pub fn default_api_port(self) -> i32 {
+        match self {
+            ResolvedCore::SingBox => DEFAULT_API_PORT,
+            ResolvedCore::Honk => DEFAULT_HONK_API_PORT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreConfig {
+    pub core_type: CoreType,
     pub ui_emoji_enabled: bool,
     pub log_timestamp: bool,
     pub data_dir: String,
@@ -73,6 +113,7 @@ pub struct Config {
     pub interface: InterfaceConfig,
     pub service: ServiceConfig,
     pub api: ApiConfig,
+    pub(crate) auto_resolved_core: Option<ResolvedCore>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -265,6 +306,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             core: CoreConfig {
+                core_type: CoreType::Auto,
                 ui_emoji_enabled: true,
                 log_timestamp: true,
                 data_dir: get_app_dir(),
@@ -300,6 +342,7 @@ impl Default for Config {
                 host: DEFAULT_API_HOST.to_string(),
                 secret: String::new(),
             },
+            auto_resolved_core: None,
         }
     }
 }
@@ -464,42 +507,370 @@ fn sync_from_singbox_json(cfg: &mut Config, presence: &ConfigPresence) -> Result
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaeTok {
+    LBrace,
+    RBrace,
+    Newline,
+    Assign,
+    Atom(bool), // quoted
+}
+
+fn lex_dae(src: &str) -> Vec<(DaeTok, String)> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Any ASCII whitespace (incl. \x0c): the atom loop below would otherwise make no progress.
+        if b.is_ascii_whitespace() && b != b'\n' {
+            i += 1;
+            continue;
+        }
+        if b == b'\n' || b == b';' {
+            out.push((DaeTok::Newline, String::new()));
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'{' {
+            out.push((DaeTok::LBrace, String::new()));
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            out.push((DaeTok::RBrace, String::new()));
+            i += 1;
+            continue;
+        }
+        if b == b':' || b == b'=' {
+            out.push((DaeTok::Assign, String::new()));
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            let mut val = String::new();
+            while i < bytes.len() && bytes[i] != quote {
+                if quote == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                }
+                let ch = src[i..].chars().next().unwrap_or('\0');
+                val.push(ch);
+                i += ch.len_utf8();
+            }
+            if i < bytes.len() && bytes[i] == quote {
+                i += 1;
+            }
+            out.push((DaeTok::Atom(true), val));
+            continue;
+        }
+
+        let start = i;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c.is_ascii_whitespace() || matches!(c, b'{' | b'}' | b';' | b'#' | b'\'' | b'"') {
+                break;
+            }
+            if c == b'/' && i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+                break;
+            }
+            // Unspaced `key:value` for the keys we read (values keep host:port intact).
+            if c == b':' && matches!(&src[start..i], "external_controller" | "secret") {
+                break;
+            }
+            // Stop at ':' when it acts as key:value separator (not inside host:port or scheme://)
+            if c == b':'
+                && (i + 1 >= bytes.len()
+                    || bytes[i + 1].is_ascii_whitespace()
+                    || matches!(bytes[i + 1], b'\'' | b'"'))
+            {
+                break;
+            }
+            if c == b'=' {
+                break;
+            }
+            i += 1;
+        }
+        if i > start {
+            out.push((DaeTok::Atom(false), src[start..i].to_string()));
+        }
+    }
+    out
+}
+
+fn extract_dae_clash_api(content: &str) -> (Option<String>, Option<String>) {
+    let tokens = lex_dae(content);
+    let mut depth: usize = 0;
+    let mut in_experimental = false;
+    let mut in_clash_api = false;
+    let mut controller = None;
+    let mut secret = None;
+    let mut idx = 0;
+
+    while idx < tokens.len() {
+        match &tokens[idx] {
+            (DaeTok::LBrace, _) => {
+                depth += 1;
+                idx += 1;
+            }
+            (DaeTok::RBrace, _) => {
+                if depth == 2 && in_clash_api {
+                    in_clash_api = false;
+                } else if depth == 1 && in_experimental {
+                    in_experimental = false;
+                }
+                depth = depth.saturating_sub(1);
+                idx += 1;
+            }
+            (DaeTok::Atom(false), key) => {
+                let mut brace_idx = idx + 1;
+                while matches!(tokens.get(brace_idx), Some((DaeTok::Newline, _))) {
+                    brace_idx += 1;
+                }
+                let next_is_lbrace = matches!(tokens.get(brace_idx), Some((DaeTok::LBrace, _)));
+                if depth == 0 && key == "experimental" && next_is_lbrace {
+                    in_experimental = true;
+                    depth = 1;
+                    idx = brace_idx + 1;
+                    continue;
+                }
+                if depth == 1 && in_experimental && key == "clash_api" && next_is_lbrace {
+                    in_clash_api = true;
+                    depth = 2;
+                    idx = brace_idx + 1;
+                    continue;
+                }
+                if depth == 2 && in_clash_api && (key == "external_controller" || key == "secret") {
+                    let mut val_idx = idx + 1;
+                    while matches!(tokens.get(val_idx), Some((DaeTok::Assign, _))) {
+                        val_idx += 1;
+                    }
+                    if let Some((DaeTok::Atom(_), val)) = tokens.get(val_idx) {
+                        if key == "external_controller" {
+                            controller = Some(val.clone());
+                        } else {
+                            secret = Some(val.clone());
+                        }
+                        idx = val_idx + 1;
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+
+    (controller, secret)
+}
+
+fn sync_from_honk_dae(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
+    let base_dir = if cfg.core.data_dir.is_empty() {
+        "."
+    } else {
+        &cfg.core.data_dir
+    };
+    let conf_path = Path::new(base_dir).join("config.dae");
+    if !conf_path.exists() {
+        return Ok(());
+    }
+
+    let content = std::fs::read_to_string(&conf_path)
+        .map_err(|e| ConfigError::Validation(format!("{}: {}", conf_path.display(), e)))?;
+
+    let (controller, secret) = extract_dae_clash_api(&content);
+
+    if let Some(ctrl) = controller {
+        let ctrl = ctrl.trim();
+        if !ctrl.is_empty() {
+            if ctrl.starts_with('[') {
+                let Some(end_bracket) = ctrl.find(']') else {
+                    return Err(ConfigError::Validation(
+                        "invalid IPv6 external_controller in config.dae".to_string(),
+                    ));
+                };
+                if let Some(port_str) = ctrl[end_bracket + 1..].strip_prefix(':') {
+                    let port: i32 = port_str.parse().map_err(|_| {
+                        ConfigError::Validation(
+                            "invalid external_controller port in config.dae".to_string(),
+                        )
+                    })?;
+                    if !validator::validate_port(port) {
+                        return Err(ConfigError::Validation(
+                            "invalid external_controller port in config.dae".to_string(),
+                        ));
+                    }
+                    if !presence.api_port {
+                        cfg.api.port = port;
+                    }
+                }
+                if !presence.api_host {
+                    return Err(ConfigError::Validation(
+                        "IPv6 external_controller in config.dae requires explicit IPv4 API_HOST in atp.conf".to_string(),
+                    ));
+                }
+            } else if let Some(colon_pos) = ctrl.rfind(':') {
+                let port_str = &ctrl[colon_pos + 1..];
+                let port: i32 = port_str.parse().map_err(|_| {
+                    ConfigError::Validation(
+                        "invalid external_controller port in config.dae".to_string(),
+                    )
+                })?;
+                if !validator::validate_port(port) {
+                    return Err(ConfigError::Validation(
+                        "invalid external_controller port in config.dae".to_string(),
+                    ));
+                }
+                if !presence.api_port {
+                    cfg.api.port = port;
+                }
+                let host_str = &ctrl[..colon_pos];
+                if !presence.api_host && !host_str.is_empty() && host_str != "0.0.0.0" {
+                    if host_str.len() >= 64 {
+                        return Err(ConfigError::Validation(
+                            "API host too long in config.dae".to_string(),
+                        ));
+                    }
+                    cfg.api.host = host_str.to_string();
+                }
+            } else if !presence.api_host && ctrl != "0.0.0.0" {
+                if ctrl.len() >= 64 {
+                    return Err(ConfigError::Validation(
+                        "API host too long in config.dae".to_string(),
+                    ));
+                }
+                cfg.api.host = ctrl.to_string();
+            }
+        }
+    }
+
+    if let Some(sec) = secret {
+        if !sec.is_empty() && !presence.api_secret {
+            if sec.len() >= 128 {
+                return Err(ConfigError::Validation(
+                    "secret too long in config.dae".to_string(),
+                ));
+            }
+            cfg.api.secret = sec;
+        }
+    }
+
+    Ok(())
+}
+
 impl Config {
-    pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
-        let path_ref = path.as_ref();
+    fn compute_auto_core(&self) -> ResolvedCore {
+        let base_dir = if self.core.data_dir.is_empty() {
+            "."
+        } else {
+            &self.core.data_dir
+        };
+        let base = Path::new(base_dir);
+        let honk_bin = base.join("bin").join("honk-core").exists();
+        let sb_bin = base.join("bin").join("sing-box").exists();
+        let dae_conf = base.join("config.dae").exists();
+        let sb_conf = base.join("config.json").exists();
+
+        if (honk_bin && (dae_conf || !sb_bin)) || (dae_conf && !sb_bin && !sb_conf) {
+            ResolvedCore::Honk
+        } else {
+            ResolvedCore::SingBox
+        }
+    }
+
+    /// Resolve active proxy core (`SingBox` or `Honk`) from `CORE_TYPE` and latched auto-detection.
+    pub fn resolved_core(&self) -> ResolvedCore {
+        match self.core.core_type {
+            CoreType::SingBox => ResolvedCore::SingBox,
+            CoreType::Honk => ResolvedCore::Honk,
+            CoreType::Auto => self
+                .auto_resolved_core
+                .unwrap_or_else(|| self.compute_auto_core()),
+        }
+    }
+
+    fn finalize_loaded(&mut self, presence: &ConfigPresence) -> Result<(), ConfigError> {
+        apply_run_dir_defaults(self)?;
+        if self.core.core_type == CoreType::Auto {
+            self.auto_resolved_core = Some(self.compute_auto_core());
+        }
+        match self.resolved_core() {
+            ResolvedCore::Honk => {
+                if !presence.api_port {
+                    self.api.port = DEFAULT_HONK_API_PORT;
+                }
+                sync_from_honk_dae(self, presence)?;
+            }
+            ResolvedCore::SingBox => {
+                sync_from_singbox_json(self, presence)?;
+            }
+        }
+        validator::config_validate_values(self)?;
+        Ok(())
+    }
+
+    fn load_inner(path_ref: &Path, require_exists: bool) -> Result<Self, ConfigError> {
         if path_ref.as_os_str().is_empty() {
             return Err(ConfigError::InvalidArgument(
                 "empty configuration path".to_string(),
+            ));
+        }
+        if require_exists && !path_ref.exists() {
+            return Err(ConfigError::NotFound(
+                path_ref.to_string_lossy().into_owned(),
             ));
         }
         let mut cfg = Config::default();
         let mut presence = ConfigPresence::default();
         atp_conf::parse_file(path_ref, &mut cfg, &mut presence)?;
-        apply_run_dir_defaults(&mut cfg)?;
-        sync_from_singbox_json(&mut cfg, &presence)?;
-        validator::config_validate_values(&cfg)?;
+        cfg.finalize_loaded(&presence)?;
         Ok(cfg)
     }
 
-    pub fn prepare_reload<P: AsRef<Path>>(source_path: P) -> Result<Self, ConfigError> {
-        let path_ref = source_path.as_ref();
-        if path_ref.as_os_str().is_empty() {
-            return Err(ConfigError::InvalidArgument(
-                "empty configuration path".to_string(),
-            ));
+    pub fn load_optional_in_dir(
+        path_ref: &Path,
+        default_data_dir: &Path,
+    ) -> Result<Self, ConfigError> {
+        let mut cfg = Config::default();
+        if !default_data_dir.as_os_str().is_empty() {
+            cfg.core.data_dir = default_data_dir.to_string_lossy().into_owned();
         }
-        if !path_ref.exists() {
-            return Err(ConfigError::NotFound(
-                path_ref.to_string_lossy().into_owned(),
-            ));
-        }
-        let mut new_config = Config::default();
         let mut presence = ConfigPresence::default();
-        atp_conf::parse_file(path_ref, &mut new_config, &mut presence)?;
-        apply_run_dir_defaults(&mut new_config)?;
-        sync_from_singbox_json(&mut new_config, &presence)?;
-        validator::config_validate_values(&new_config)?;
-        Ok(new_config)
+        if path_ref.exists() {
+            atp_conf::parse_file(path_ref, &mut cfg, &mut presence)?;
+        }
+        cfg.finalize_loaded(&presence)?;
+        Ok(cfg)
+    }
+
+    pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        Self::load_inner(path.as_ref(), false)
+    }
+
+    pub fn prepare_reload<P: AsRef<Path>>(source_path: P) -> Result<Self, ConfigError> {
+        Self::load_inner(source_path.as_ref(), true)
     }
 }
 
@@ -544,6 +915,12 @@ pub fn classify_reload(current: &Config, candidate: &Config) -> ReloadClassifica
         changes |= ReloadChanges::STATIC;
     }
 
+    if current.core.core_type != candidate.core.core_type
+        || current.resolved_core() != candidate.resolved_core()
+    {
+        changes |= ReloadChanges::REQUIRES_RESTART;
+        restart_fields.push("CORE_TYPE");
+    }
     if current.core.data_dir != candidate.core.data_dir {
         changes |= ReloadChanges::REQUIRES_RESTART;
         restart_fields.push("DATA_DIR");
