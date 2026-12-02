@@ -130,11 +130,11 @@ impl Supervisor {
 
         let core = cfg.resolved_core();
         let work_dir = base_dir.to_string();
-        let (bin_name, conf_name, log_name, pid_name) = match core {
-            ResolvedCore::SingBox => ("sing-box", "config.json", "sing-box.log", "sing-box.pid"),
-            ResolvedCore::Honk => ("honk-core", "config.dae", "honk.log", "honk.pid"),
+        let (conf_name, log_name, pid_name) = match core {
+            ResolvedCore::SingBox => ("config.json", "sing-box.log", "sing-box.pid"),
+            ResolvedCore::Honk => ("config.dae", "honk.log", "honk.pid"),
         };
-        let bin_path = format!("{}/bin/{}", base_dir, bin_name);
+        let bin_path = format!("{}/bin/{}", base_dir, core.bin_name());
         let conf_path = format!("{}/{}", base_dir, conf_name);
         let log_path = format!("{}/{}", base_dir, log_name);
 

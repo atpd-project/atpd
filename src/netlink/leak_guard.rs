@@ -464,6 +464,17 @@ pub fn apply_ipv6_leak_guard_from_config_file(conf_path: &str) -> io::Result<()>
     apply_ipv6_leak_guard(guard.as_ref())
 }
 
+/// Applies IPv6 leak guard only when the active core uses sing-box `config.json`.
+pub fn apply_ipv6_leak_guard_for_core(
+    core: crate::config::ResolvedCore,
+    conf_path: &str,
+) -> io::Result<()> {
+    if core == crate::config::ResolvedCore::Honk {
+        return Ok(());
+    }
+    apply_ipv6_leak_guard_from_config_file(conf_path)
+}
+
 /// Re-applies the guard only if its rules or lo address were flushed (e.g. by
 /// netd); the rule multicast groups are not subscribed to, so this runs from the
 /// netlink debounce. Rate-limited because it forks a shell on the reactor thread.
@@ -498,6 +509,17 @@ pub fn reconcile_ipv6_leak_guard(conf_path: &str) -> io::Result<()> {
     }
     crate::log_warn!("IPv6 leak guard: rules or lo address missing, re-applying");
     exec_leak_guard_commands(&cmds)
+}
+
+/// Reconciles IPv6 leak guard only when the active core uses sing-box `config.json`.
+pub fn reconcile_ipv6_leak_guard_for_core(
+    core: crate::config::ResolvedCore,
+    conf_path: &str,
+) -> io::Result<()> {
+    if core == crate::config::ResolvedCore::Honk {
+        return Ok(());
+    }
+    reconcile_ipv6_leak_guard(conf_path)
 }
 
 /// Cleans up any existing IPv6 leak guard rules and lo address.
@@ -689,5 +711,19 @@ mod tests {
             None
         );
         assert!(guard_from_config_file("/").is_err());
+    }
+
+    #[test]
+    fn test_honk_skips_json_leak_guard() {
+        assert!(apply_ipv6_leak_guard_for_core(
+            crate::config::ResolvedCore::Honk,
+            "/nonexistent/config.dae"
+        )
+        .is_ok());
+        assert!(reconcile_ipv6_leak_guard_for_core(
+            crate::config::ResolvedCore::Honk,
+            "/nonexistent/config.dae"
+        )
+        .is_ok());
     }
 }

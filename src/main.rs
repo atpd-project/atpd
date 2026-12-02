@@ -374,6 +374,21 @@ fn main() {
     } else if is_explicit {
         eprintln!("Cannot read configuration: {}", cfg_path.display());
         std::process::exit(1);
+    } else {
+        let data_dir = if !config.core.data_dir.is_empty() {
+            PathBuf::from(&config.core.data_dir)
+        } else {
+            PathBuf::from(".")
+        };
+        match Config::load_optional_in_dir(&cfg_path, &data_dir) {
+            Ok(loaded) => {
+                config = loaded;
+            }
+            Err(_) => {
+                eprintln!("Invalid configuration in {}", data_dir.display());
+                std::process::exit(1);
+            }
+        }
     }
 
     let exit_code = match opts.command {
