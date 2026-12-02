@@ -96,6 +96,12 @@ pub const CONFIG_SCHEMA: &[ConfigKeySpec] = &[
         allow_empty: false,
     },
     ConfigKeySpec {
+        name: "CORE_TYPE",
+        value_type: ConfigValueType::String,
+        canonical_name: "CORE_TYPE",
+        allow_empty: false,
+    },
+    ConfigKeySpec {
         name: "CORE_USER_GROUP",
         value_type: ConfigValueType::String,
         canonical_name: "CORE_USER_GROUP",

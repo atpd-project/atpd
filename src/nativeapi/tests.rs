@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 fn default_test_config(port: u16) -> Config {
     Config {
         core: CoreConfig {
+            core_type: crate::config::CoreType::Auto,
             ui_emoji_enabled: false,
             log_timestamp: false,
             data_dir: String::new(),
@@ -62,6 +63,7 @@ fn default_test_config(port: u16) -> Config {
             host: "127.0.0.1".to_string(),
             secret: String::new(),
         },
+        auto_resolved_core: None,
     }
 }
 
