@@ -36,9 +36,9 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
-  # honk-core built from source: upstream publishes only Android binaries. Bump with care.
+  # honk-core built from a release tag: release assets are Android/bionic only and cannot run here.
   HONK_REPO: https://github.com/yapixel/honk.git
-  HONK_SHA: 2b41af983126f28f7bf5c5a2fa0aafe7f8839fb2
+  HONK_TAG: v0.1.0-beta.7
   # Same reF1nd build atpd's integration lane uses.
   SINGBOX_URL: https://github.com/reF1nd/sing-box-releases/releases/download/v1.14.0-reF1nd.1/sing-box-1.14.0-reF1nd.1-linux-arm64-glibc.tar.gz
   SINGBOX_FALLBACK_URL: https://github.com/reF1nd/sing-box-releases/releases/download/v1.14.0-reF1nd.1/sing-box-1.14.0-reF1nd.1-android-arm64.tar.gz
@@ -346,13 +346,13 @@ jobs:
         uses: actions/cache@v5
         with:
           path: honk-bin/honk-core
-          key: honk-core-${{ env.HONK_SHA }}-clash-api-${{ runner.os }}-${{ runner.arch }}
+          key: honk-core-${{ env.HONK_TAG }}-clash-api-${{ runner.os }}-${{ runner.arch }}
 
       - name: Build honk-core
         if: steps.honk-cache.outputs.cache-hit != 'true'
         run: |
           git init -q honk-src
-          git -C honk-src fetch -q --depth 1 "$HONK_REPO" "$HONK_SHA"
+          git -C honk-src fetch -q --depth 1 "$HONK_REPO" "refs/tags/$HONK_TAG"
           git -C honk-src checkout -q FETCH_HEAD
           cd honk-src
           # Installs the toolchain pinned in honk's rust-toolchain.toml.
