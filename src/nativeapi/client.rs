@@ -90,6 +90,7 @@ impl Client {
         })
     }
 
+    #[allow(dead_code)]
     pub fn from_config(cfg: &Config) -> Result<Self, ClientError> {
         Self::new(
             &cfg.api.host,

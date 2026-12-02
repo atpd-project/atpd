@@ -2,12 +2,14 @@
 //!
 //! Mirrors `tests/test_api_host.c`, `tests/test_api_snapshot.c`, and `tests/test_api_vpn_mode.c`.
 
+use super::clash::ClashClient;
 use super::client::{Client, ClientError};
 use super::proto::{self, ProtoError};
 use super::status::SingboxClashModeStatus;
 use super::{is_clash_mode_supported, match_clash_mode, ApiHandle, ApiProbes};
 use crate::config::{
-    ApiConfig, Config, CoreConfig, InterfaceConfig, ServiceConfig, ATP_MAX_VPN_BYPASS_ROUTES,
+    ApiConfig, Config, CoreConfig, CoreType, InterfaceConfig, ServiceConfig,
+    ATP_MAX_VPN_BYPASS_ROUTES,
 };
 use crate::context::{VpnChange, VpnState};
 use crate::reactor::{Event, Reactor};
@@ -15,7 +17,7 @@ use crate::supervisor::Probes;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -890,4 +892,326 @@ fn test_supervisor_probes_integration() {
     assert!(probes.api_healthy());
 
     api.shutdown();
+}
+
+type RawHttpHandler =
+    Arc<dyn Fn(&str, &str, &HashMap<String, String>, &[u8]) -> Vec<u8> + Send + Sync>;
+
+struct RawHttpServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RawHttpServer {
+    fn new(handler: RawHttpHandler) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw http server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("local addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut header_end = None;
+                        while buf.len() < 65536 {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = Some(pos);
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            let head_str = String::from_utf8_lossy(&buf[..hend]);
+                            let mut lines = head_str.split("\r\n");
+                            let req_line = lines.next().unwrap_or("");
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("").to_string();
+                            let path = parts.next().unwrap_or("").to_string();
+                            let mut headers = HashMap::new();
+                            for l in lines {
+                                if let Some((k, v)) = l.split_once(':') {
+                                    headers.insert(
+                                        k.trim().to_ascii_lowercase(),
+                                        v.trim().to_string(),
+                                    );
+                                }
+                            }
+                            let content_len: usize = headers
+                                .get("content-length")
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let mut body = buf[hend + 4..].to_vec();
+                            while body.len() < content_len {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => body.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            body.truncate(content_len);
+                            let resp = handler(&method, &path, &headers, &body);
+                            let _ = stream.write_all(&resp);
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for RawHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn http_json_resp(status: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+
+#[test]
+fn test_clash_client_version_status_and_auth() {
+    let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_patch = Arc::new(Mutex::new(Vec::<String>::new()));
+    let auth_ref = Arc::clone(&seen_auth);
+    let patch_ref = Arc::clone(&seen_patch);
+
+    let srv = RawHttpServer::new(Arc::new(move |method, path, headers, body| {
+        auth_ref
+            .lock()
+            .unwrap()
+            .push(headers.get("authorization").cloned());
+        match (method, path) {
+            ("GET", "/version") => {
+                http_json_resp("200 OK", r#"{"version":"honk 0.2.0","premium":true}"#)
+            }
+            ("GET", "/connections") => http_json_resp(
+                "200 OK",
+                r#"{"downloadTotal":1234,"uploadTotal":567,"connections":[{},{}],"memory":4096}"#,
+            ),
+            ("GET", "/configs") => http_json_resp(
+                "200 OK",
+                r#"{"mode":"Rule","mode-list":["Rule","Global","Direct"]}"#,
+            ),
+            ("PATCH", "/configs") => {
+                patch_ref
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(body).to_string());
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec()
+            }
+            _ => http_json_resp("404 Not Found", r#"{"message":"not found"}"#),
+        }
+    }));
+
+    let client = ClashClient::new("127.0.0.1", srv.port, "top-secret", Duration::from_secs(1))
+        .expect("create clash client");
+
+    assert_eq!(client.get_version().expect("version"), "honk 0.2.0");
+
+    let status = client.get_status().expect("status");
+    assert_eq!(status.downlink_total, 1234);
+    assert_eq!(status.uplink_total, 567);
+    assert_eq!(status.connections_out, 2);
+    assert_eq!(status.memory, 4096);
+    assert!(status.traffic_available);
+    assert_eq!(status.goroutines, -1);
+
+    let modes = client.get_clash_mode_status().expect("configs");
+    assert_eq!(modes.current_mode, "Rule");
+    assert_eq!(modes.modes, vec!["Rule", "Global", "Direct"]);
+
+    client.set_clash_mode("Direct").expect("patch mode");
+    let patches = seen_patch.lock().unwrap();
+    assert_eq!(patches.as_slice(), &[r#"{"mode":"Direct"}"#]);
+
+    let auths = seen_auth.lock().unwrap();
+    assert!(auths
+        .iter()
+        .all(|a| a.as_deref() == Some("Bearer top-secret")));
+}
+
+#[test]
+fn test_clash_client_error_and_chunked_bounds() {
+    let srv = RawHttpServer::new(Arc::new(|_method, path, _headers, _body| match path {
+        "/version" => {
+            let chunk1 = br#"{"version":"honk "#;
+            let chunk2 = br#"chunked"}"#;
+            let mut out =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    .to_vec();
+            out.extend_from_slice(format!("{:x}\r\n", chunk1.len()).as_bytes());
+            out.extend_from_slice(chunk1);
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(format!("{:x}\r\n", chunk2.len()).as_bytes());
+            out.extend_from_slice(chunk2);
+            out.extend_from_slice(b"\r\n0\r\n\r\n");
+            out
+        }
+        "/configs" => http_json_resp("401 Unauthorized", r#"{"message":"Unauthorized"}"#),
+        "/connections" => {
+            let big = "a".repeat(1024 * 1024 + 64);
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                big.len(),
+                big
+            )
+            .into_bytes()
+        }
+        _ => http_json_resp("404 Not Found", "{}"),
+    }));
+
+    let client =
+        ClashClient::new("127.0.0.1", srv.port, "", Duration::from_secs(1)).expect("client");
+    assert_eq!(
+        client.get_version().expect("chunked version"),
+        "honk chunked"
+    );
+    assert!(client.get_clash_mode_status().is_err());
+    assert!(client.get_status().is_err());
+}
+
+#[test]
+fn test_clash_client_chunked_integer_overflow_rejected() {
+    let srv = RawHttpServer::new(Arc::new(|_method, _path, _headers, _body| {
+        let mut out =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        let first = br#"{"version":"1"}"#;
+        out.extend_from_slice(format!("{:x}\r\n", first.len()).as_bytes());
+        out.extend_from_slice(first);
+        out.extend_from_slice(b"\r\nffffffffffffffff\r\n");
+        out
+    }));
+
+    let client =
+        ClashClient::new("127.0.0.1", srv.port, "", Duration::from_secs(1)).expect("client");
+    assert!(client.get_version().is_err());
+}
+
+#[test]
+fn test_honk_vpn_unsupported_mode_does_not_retry_forever() {
+    let version_calls = Arc::new(AtomicUsize::new(0));
+    let configs_calls = Arc::new(AtomicUsize::new(0));
+    let patch_calls = Arc::new(AtomicUsize::new(0));
+    let vc = Arc::clone(&version_calls);
+    let cc = Arc::clone(&configs_calls);
+    let pc = Arc::clone(&patch_calls);
+
+    let srv = RawHttpServer::new(Arc::new(move |method, path, _headers, _body| {
+        match (method, path) {
+            ("GET", "/version") => {
+                vc.fetch_add(1, Ordering::Relaxed);
+                http_json_resp("200 OK", r#"{"version":"honk 0.2.0"}"#)
+            }
+            ("GET", "/connections") => http_json_resp(
+                "200 OK",
+                r#"{"downloadTotal":0,"uploadTotal":0,"connections":[],"memory":1024}"#,
+            ),
+            ("GET", "/configs") => {
+                cc.fetch_add(1, Ordering::Relaxed);
+                http_json_resp(
+                    "200 OK",
+                    r#"{"mode":"Rule","mode-list":["Rule","Global","Direct"]}"#,
+                )
+            }
+            ("PATCH", "/configs") => {
+                pc.fetch_add(1, Ordering::Relaxed);
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec()
+            }
+            _ => http_json_resp("404 Not Found", "{}"),
+        }
+    }));
+
+    let mut cfg = default_test_config(srv.port);
+    cfg.core.core_type = CoreType::Honk;
+    cfg.interface.vpn_auto_mode = true;
+    cfg.interface.vpn_target_mode = "Google VPN".to_string();
+
+    let mut reactor = Reactor::new().expect("reactor");
+    let mut api = ApiHandle::new(&cfg, reactor.waker()).expect("api");
+
+    // Wait for initial refresh tick before sending VPN change
+    let mut events = Vec::new();
+    let start = Instant::now();
+    while api.snapshot().generation < 1 && start.elapsed() < Duration::from_secs(2) {
+        events.clear();
+        let _ = reactor.wait(&mut events);
+        for ev in &events {
+            if *ev == Event::Wakeup {
+                api.on_wakeup();
+            }
+        }
+    }
+
+    // Trigger VPN ready
+    api.on_vpn_change(VpnChange {
+        state: VpnState::Ready,
+        iface: Some("ipsec0".to_string()),
+        teardown: false,
+    });
+
+    // Wait for at least two more worker cycles (>1.2s)
+    let start2 = Instant::now();
+    while (api.snapshot().generation < 3 || start2.elapsed() < Duration::from_millis(1200))
+        && start2.elapsed() < Duration::from_secs(3)
+    {
+        events.clear();
+        let _ = reactor.wait(&mut events);
+        for ev in &events {
+            if *ev == Event::Wakeup {
+                api.on_wakeup();
+            }
+        }
+    }
+
+    api.shutdown();
+
+    // Every refresh_candidate calls /connections -> /version -> /configs once each.
+    // Only apply_vpn_mode calls /configs without calling /version, so (configs - versions)
+    // equals the exact number of apply_vpn_mode attempts (must be 1, never retried per tick).
+    let total_versions = version_calls.load(Ordering::Relaxed);
+    let total_configs = configs_calls.load(Ordering::Relaxed);
+    assert!(total_versions >= 2);
+    assert_eq!(
+        total_configs - total_versions,
+        1,
+        "unsupported mode should be attempted once (versions={}, configs={})",
+        total_versions,
+        total_configs
+    );
+    assert_eq!(patch_calls.load(Ordering::Relaxed), 0);
 }
