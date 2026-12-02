@@ -1,6 +1,6 @@
 use super::credentials::*;
 use super::*;
-use crate::config::Config;
+use crate::config::{Config, CoreType, ResolvedCore};
 use crate::reactor::{Event, Reactor, TimerId};
 
 // Mirrors tests/test_service_credentials.c: root credentials resolution without lookups
@@ -852,4 +852,159 @@ fn test_stop_signal_pending_sees_blocked_sigterm() {
         libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
     }
     assert!(!stop_signal_pending());
+}
+
+#[test]
+fn test_supervisor_new_honk_paths() {
+    let mut cfg = Config::default();
+    cfg.core.data_dir = "/data/adb/atp".to_string();
+    cfg.core.run_dir = "run".to_string();
+    cfg.core.core_type = CoreType::Honk;
+
+    let sup = Supervisor::new(&cfg).expect("create honk supervisor");
+    assert_eq!(sup.core, ResolvedCore::Honk);
+    assert_eq!(sup.bin_path, "/data/adb/atp/bin/honk-core");
+    assert_eq!(sup.conf_path, "/data/adb/atp/config.dae");
+    assert_eq!(sup.log_path, "/data/adb/atp/honk.log");
+    assert_eq!(sup.pid_path, "/data/adb/atp/run/honk.pid");
+}
+
+#[test]
+fn test_honk_service_args() {
+    let args = process::build_service_args_for_core(
+        ResolvedCore::Honk,
+        "/bin/honk-core",
+        "/work",
+        "/work/config.dae",
+        "",
+    )
+    .expect("honk default args");
+    assert_eq!(args, vec!["/bin/honk-core", "-c", "/work/config.dae"]);
+
+    let args_custom = process::build_service_args_for_core(
+        ResolvedCore::Honk,
+        "/bin/honk-core",
+        "/work",
+        "/work/config.dae",
+        "--disable-timestamp --config /alt.dae",
+    )
+    .expect("honk --config space");
+    assert_eq!(
+        args_custom,
+        vec![
+            "/bin/honk-core",
+            "--disable-timestamp",
+            "--config",
+            "/alt.dae"
+        ]
+    );
+
+    let args_eq = process::build_service_args_for_core(
+        ResolvedCore::Honk,
+        "/bin/honk-core",
+        "/work",
+        "/work/config.dae",
+        "--config=/alt.dae",
+    )
+    .expect("honk --config=");
+    assert_eq!(args_eq, vec!["/bin/honk-core", "--config=/alt.dae"]);
+}
+
+#[test]
+fn test_honk_validate_config_preflight() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new("");
+    let bin = env.dir.join("bin/honk-core");
+    let dae = env.dir.join("config.dae");
+
+    // Non-executable binary rejected
+    std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&bin, perms.clone()).unwrap();
+    std::fs::write(&dae, "global {}\n").unwrap();
+    assert!(process::service_validate_config_for_core(
+        ResolvedCore::Honk,
+        bin.to_str().unwrap(),
+        env.dir.to_str().unwrap(),
+        dae.to_str().unwrap(),
+        "",
+    )
+    .is_err());
+
+    // Executable binary + valid config.dae passes
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+    assert!(process::service_validate_config_for_core(
+        ResolvedCore::Honk,
+        bin.to_str().unwrap(),
+        env.dir.to_str().unwrap(),
+        dae.to_str().unwrap(),
+        "",
+    )
+    .is_ok());
+
+    // Empty or invalid UTF-8 config.dae rejected
+    std::fs::write(&dae, "").unwrap();
+    assert!(process::service_validate_config_for_core(
+        ResolvedCore::Honk,
+        bin.to_str().unwrap(),
+        env.dir.to_str().unwrap(),
+        dae.to_str().unwrap(),
+        "",
+    )
+    .is_err());
+
+    std::fs::write(&dae, [0xff, 0xfe]).unwrap();
+    assert!(process::service_validate_config_for_core(
+        ResolvedCore::Honk,
+        bin.to_str().unwrap(),
+        env.dir.to_str().unwrap(),
+        dae.to_str().unwrap(),
+        "",
+    )
+    .is_err());
+
+    // Custom --config=/alt.dae validates alt.dae even when default config.dae is missing
+    let _ = std::fs::remove_file(&dae);
+    let alt = env.dir.join("alt.dae");
+    std::fs::write(&alt, "global { log_level: info }\n").unwrap();
+    assert!(process::service_validate_config_for_core(
+        ResolvedCore::Honk,
+        bin.to_str().unwrap(),
+        env.dir.to_str().unwrap(),
+        dae.to_str().unwrap(),
+        &format!("--config={}", alt.display()),
+    )
+    .is_ok());
+}
+
+#[test]
+fn test_honk_spawn_and_validate_process() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new("");
+    let bin = env.dir.join("bin/honk-core");
+    std::fs::write(&bin, "#!/bin/sh\nwhile true; do sleep 1; done\n").unwrap();
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+    std::fs::write(env.dir.join("config.dae"), "global {}\n").unwrap();
+
+    let mut cfg = env.config.clone();
+    cfg.core.core_type = CoreType::Honk;
+    let mut reactor = Reactor::new().expect("create reactor");
+    let _guard = child_test_lock();
+
+    let mut sup = Supervisor::new(&cfg).expect("create honk supervisor");
+    sup.start(&mut reactor).expect("start honk");
+    let pid = sup.child_pid.expect("child pid");
+    assert!(process::validate_process(
+        pid,
+        sup.child_starttime_ticks,
+        &sup.bin_path
+    ));
+    assert!(std::path::Path::new(&sup.pid_path).exists());
+
+    sup.stop(&mut reactor).expect("stop honk");
+    assert!(!std::path::Path::new(&sup.pid_path).exists());
 }

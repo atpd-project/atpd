@@ -5,7 +5,7 @@ pub mod process;
 #[cfg(test)]
 mod tests;
 
-use crate::config::Config;
+use crate::config::{Config, ResolvedCore};
 use crate::reactor::{Reactor, TimerId};
 use std::io;
 use std::path::Path;
@@ -89,6 +89,7 @@ impl From<std::io::Error> for SupervisorError {
 }
 
 pub struct Supervisor {
+    pub core: ResolvedCore,
     pub bin_path: String,
     pub work_dir: String,
     pub conf_path: String,
@@ -127,10 +128,15 @@ impl Supervisor {
             &cfg.core.data_dir
         };
 
+        let core = cfg.resolved_core();
         let work_dir = base_dir.to_string();
-        let bin_path = format!("{}/bin/sing-box", base_dir);
-        let conf_path = format!("{}/config.json", base_dir);
-        let log_path = format!("{}/sing-box.log", base_dir);
+        let (bin_name, conf_name, log_name, pid_name) = match core {
+            ResolvedCore::SingBox => ("sing-box", "config.json", "sing-box.log", "sing-box.pid"),
+            ResolvedCore::Honk => ("honk-core", "config.dae", "honk.log", "honk.pid"),
+        };
+        let bin_path = format!("{}/bin/{}", base_dir, bin_name);
+        let conf_path = format!("{}/{}", base_dir, conf_name);
+        let log_path = format!("{}/{}", base_dir, log_name);
 
         let run_dir = if cfg.core.run_dir.is_empty() {
             crate::config::ATP_RUN_DIR
@@ -139,9 +145,9 @@ impl Supervisor {
         };
 
         let pid_path = if run_dir.starts_with('/') {
-            format!("{}/sing-box.pid", run_dir)
+            format!("{}/{}", run_dir, pid_name)
         } else {
-            format!("{}/{}/sing-box.pid", base_dir, run_dir)
+            format!("{}/{}/{}", base_dir, run_dir, pid_name)
         };
 
         let max_failures = if cfg.service.max_failures > 0 {
@@ -181,6 +187,7 @@ impl Supervisor {
         };
 
         Ok(Self {
+            core,
             bin_path,
             work_dir,
             conf_path,
@@ -248,7 +255,8 @@ impl Supervisor {
     }
 
     pub fn validate_config(&self) -> Result<(), SupervisorError> {
-        process::service_validate_config(
+        process::service_validate_config_for_core(
+            self.core,
             &self.bin_path,
             &self.work_dir,
             &self.conf_path,
@@ -349,7 +357,11 @@ impl Supervisor {
         let mut result = Ok(());
 
         if let Some(pid) = self.child_pid.take() {
-            crate::log_info!("Service: stopping sing-box (PID: {})", pid);
+            crate::log_info!(
+                "Service: stopping {} (PID: {})",
+                self.core.display_name(),
+                pid
+            );
             let mut reaped = false;
             let attempts = if self.stop_timeout_sec > 0 {
                 self.stop_timeout_sec * 10
@@ -396,7 +408,8 @@ impl Supervisor {
 
             if !reaped {
                 crate::log_warn!(
-                    "Service: sing-box did not exit within {}s, sending SIGKILL",
+                    "Service: {} did not exit within {}s, sending SIGKILL",
+                    self.core.display_name(),
                     attempts / 10
                 );
                 if let Some(target_pid) = target {
@@ -454,9 +467,17 @@ impl Supervisor {
                         if target == Some(reaped_pid) {
                             reaped_our_child = true;
                             if let Some(code) = status.exit_status() {
-                                crate::log_warn!("Service: sing-box exited with code {}", code);
+                                crate::log_warn!(
+                                    "Service: {} exited with code {}",
+                                    self.core.display_name(),
+                                    code
+                                );
                             } else if let Some(sig) = status.terminating_signal() {
-                                crate::log_warn!("Service: sing-box killed by signal {}", sig);
+                                crate::log_warn!(
+                                    "Service: {} killed by signal {}",
+                                    self.core.display_name(),
+                                    sig
+                                );
                             }
                         }
                         break;
@@ -744,7 +765,8 @@ impl Supervisor {
     }
 
     fn spawn_process(&mut self) -> Result<(i32, u64), SupervisorError> {
-        let res = process::service_spawn(
+        let res = process::service_spawn_for_core(
+            self.core,
             &self.bin_path,
             &self.work_dir,
             &self.conf_path,
@@ -756,7 +778,11 @@ impl Supervisor {
             &self.service_env,
         );
         match &res {
-            Ok((pid, _)) => crate::log_info!("Service: spawned sing-box (PID: {})", pid),
+            Ok((pid, _)) => crate::log_info!(
+                "Service: spawned {} (PID: {})",
+                self.core.display_name(),
+                pid
+            ),
             Err(e) => crate::log_error!("Service: {}", e),
         }
         res

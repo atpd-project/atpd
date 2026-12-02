@@ -38,18 +38,19 @@ fn preflight_startup(config: &Config) -> i32 {
         }
     };
 
+    let core_name = supervisor.core.display_name();
     println!(
-        "Checking sing-box configuration (binary: {}, config: {})...",
-        supervisor.bin_path, supervisor.conf_path
+        "Checking {} configuration (binary: {}, config: {})...",
+        core_name, supervisor.bin_path, supervisor.conf_path
     );
 
     if supervisor.validate_config().is_err() {
-        println!("sing-box configuration check: FAIL");
-        eprintln!("Error: sing-box configuration validation failed");
+        println!("{} configuration check: FAIL", core_name);
+        eprintln!("Error: {} configuration validation failed", core_name);
         return 1;
     }
 
-    println!("sing-box configuration check: PASS");
+    println!("{} configuration check: PASS", core_name);
     0
 }
 

@@ -1,4 +1,5 @@
 use super::SupervisorError;
+use crate::config::ResolvedCore;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Write};
@@ -6,23 +7,48 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub fn service_args_have_custom_config(value: &str) -> Result<bool, SupervisorError> {
+pub fn service_args_custom_config_path(value: &str) -> Result<Option<String>, SupervisorError> {
     if value.contains('\'') || value.contains('"') || value.contains('\\') {
         return Err(SupervisorError::ConfigValidationFailed(
             "SERVICE_ARGS does not support shell quoting or escaping".to_string(),
         ));
     }
 
+    let mut custom = None;
+    let mut expect_next = false;
     for token in value.split_ascii_whitespace() {
-        if token == "-c" || token == "-C" {
-            return Ok(true);
+        if expect_next {
+            custom = Some(token.to_string());
+            expect_next = false;
+            continue;
+        }
+        if token == "-c" || token == "-C" || token == "--config" {
+            expect_next = true;
+            if custom.is_none() {
+                custom = Some(String::new());
+            }
+        } else if let Some(path) = token.strip_prefix("--config=") {
+            if !path.is_empty() {
+                custom = Some(path.to_string());
+            }
         }
     }
 
-    Ok(false)
+    Ok(custom.filter(|p| !p.is_empty()).or_else(|| {
+        // Handle bare `-c` / `--config` at end of SERVICE_ARGS by still suppressing default -c.
+        value
+            .split_ascii_whitespace()
+            .any(|t| t == "-c" || t == "-C" || t == "--config")
+            .then(String::new)
+    }))
 }
 
-pub fn build_service_args(
+pub fn service_args_have_custom_config(value: &str) -> Result<bool, SupervisorError> {
+    Ok(service_args_custom_config_path(value)?.is_some())
+}
+
+pub fn build_service_args_for_core(
+    core: ResolvedCore,
     bin_path: &str,
     work_dir: &str,
     conf_path: &str,
@@ -32,11 +58,13 @@ pub fn build_service_args(
 
     let mut args = Vec::with_capacity(30);
     args.push(bin_path.to_string());
-    args.push("run".to_string());
+    if core == ResolvedCore::SingBox {
+        args.push("run".to_string());
 
-    if !work_dir.is_empty() {
-        args.push("-D".to_string());
-        args.push(work_dir.to_string());
+        if !work_dir.is_empty() {
+            args.push("-D".to_string());
+            args.push(work_dir.to_string());
+        }
     }
 
     if !has_custom_c && !conf_path.is_empty() {
@@ -53,6 +81,22 @@ pub fn build_service_args(
     }
 
     Ok(args)
+}
+
+#[cfg(test)]
+pub fn build_service_args(
+    bin_path: &str,
+    work_dir: &str,
+    conf_path: &str,
+    service_args: &str,
+) -> Result<Vec<String>, SupervisorError> {
+    build_service_args_for_core(
+        ResolvedCore::SingBox,
+        bin_path,
+        work_dir,
+        conf_path,
+        service_args,
+    )
 }
 
 pub fn parse_service_env(env_str: &str) -> Result<Vec<(String, String)>, SupervisorError> {
@@ -225,8 +269,19 @@ pub fn validate_process(pid: i32, expected_starttime: u64, bin_path: &str) -> bo
 
     let comm_path = format!("/proc/{}/comm", pid);
     if let Ok(comm_content) = std::fs::read_to_string(&comm_path) {
-        if comm_content.trim() == "sing-box" {
+        let comm = comm_content.trim();
+        if comm == "sing-box" || comm == "honk-core" {
             return true;
+        }
+        if let Some(bin_name) = Path::new(bin_path).file_name().and_then(|n| n.to_str()) {
+            // /proc/<pid>/comm is truncated to 15 bytes (TASK_COMM_LEN - 1).
+            let mut prefix_end = bin_name.len().min(15);
+            while !bin_name.is_char_boundary(prefix_end) {
+                prefix_end -= 1;
+            }
+            if comm == &bin_name[..prefix_end] {
+                return true;
+            }
         }
     }
 
@@ -255,7 +310,8 @@ fn resolve_supplementary_groups(user: &str, gid: libc::gid_t) -> io::Result<Vec<
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn service_spawn(
+pub fn service_spawn_for_core(
+    core: ResolvedCore,
     bin_path: &str,
     work_dir: &str,
     conf_path: &str,
@@ -296,7 +352,7 @@ pub fn service_spawn(
         None
     };
 
-    let args = build_service_args(bin_path, work_dir, conf_path, service_args)?;
+    let args = build_service_args_for_core(core, bin_path, work_dir, conf_path, service_args)?;
     let env_vars = parse_service_env(service_env)?;
 
     let log_path_ref = Path::new(log_path);
@@ -311,9 +367,10 @@ pub fn service_spawn(
         }
         Err(e) => {
             crate::log_warn!(
-                "Service: cannot open {}: {}; sing-box output is discarded",
+                "Service: cannot open {}: {}; {} output is discarded",
                 log_path,
-                e
+                e,
+                core.display_name()
             );
             (None, None)
         }
@@ -422,7 +479,8 @@ pub fn service_spawn(
     Ok((pid, starttime))
 }
 
-pub fn service_validate_config(
+pub fn service_validate_config_for_core(
+    core: ResolvedCore,
     bin_path: &str,
     work_dir: &str,
     conf_path: &str,
@@ -432,7 +490,56 @@ pub fn service_validate_config(
         return Err(SupervisorError::BinaryNotFound(bin_path.to_string()));
     }
 
-    let mut args = build_service_args(bin_path, work_dir, conf_path, service_args)?;
+    if core == ResolvedCore::Honk {
+        rustix::fs::access(bin_path, rustix::fs::Access::EXEC_OK).map_err(|e| {
+            SupervisorError::ConfigValidationFailed(format!(
+                "honk-core binary is not executable ({}): {}",
+                bin_path,
+                io::Error::from(e)
+            ))
+        })?;
+
+        let custom_conf = service_args_custom_config_path(service_args)?;
+        let effective_conf = match custom_conf.as_deref() {
+            Some(p) if !p.is_empty() => p,
+            _ => conf_path,
+        };
+        if effective_conf.is_empty() {
+            return Err(SupervisorError::ConfigValidationFailed(
+                "honk configuration path is empty".to_string(),
+            ));
+        }
+
+        let effective_path = if Path::new(effective_conf).is_relative() && !work_dir.is_empty() {
+            Path::new(work_dir).join(effective_conf)
+        } else {
+            Path::new(effective_conf).to_path_buf()
+        };
+
+        let meta = std::fs::metadata(&effective_path).map_err(|e| {
+            SupervisorError::ConfigValidationFailed(format!(
+                "honk config not accessible ({}): {}",
+                effective_path.display(),
+                e
+            ))
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(SupervisorError::ConfigValidationFailed(format!(
+                "honk config is empty or not a regular file: {}",
+                effective_path.display()
+            )));
+        }
+        std::fs::read_to_string(&effective_path).map_err(|e| {
+            SupervisorError::ConfigValidationFailed(format!(
+                "honk config unreadable or invalid UTF-8 ({}): {}",
+                effective_path.display(),
+                e
+            ))
+        })?;
+        return Ok(());
+    }
+
+    let mut args = build_service_args_for_core(core, bin_path, work_dir, conf_path, service_args)?;
     if args.len() > 1 {
         args[1] = "check".to_string();
     }
