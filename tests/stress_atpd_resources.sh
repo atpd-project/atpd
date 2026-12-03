@@ -46,7 +46,9 @@ collect_resources() {
 }
 
 status_ok() {
-    run_timeout 2 "$ATP_BIN" -c "$CONF_FILE" status 2>/dev/null | grep -q "RUNNING"
+    local status_out
+    status_out="$(run_timeout 2 "$ATP_BIN" -c "$CONF_FILE" status 2>/dev/null || true)"
+    grep -q "RUNNING" <<<"$status_out"
 }
 
 session_connect() {

@@ -16,7 +16,7 @@ int main(void) {
 EOF
     zig cc -fsanitize=address -o /tmp/probe_asan /tmp/probe_asan.c -lpthread -l:libasan.so.8
     out="$(/tmp/probe_asan 2>&1 || true)"
-    if echo "$out" | grep -q "AddressSanitizer: heap-buffer-overflow"; then
+    if grep -q "AddressSanitizer: heap-buffer-overflow" <<<"$out"; then
       echo "PROBE_PASS: ASan runtime actively intercepting violations"
       exit 0
     else
@@ -51,7 +51,7 @@ EOF
     zig cc -fsanitize=thread -o /tmp/probe_tsan /tmp/probe_tsan.c -lpthread
     rc=0
     out="$(/tmp/probe_tsan 2>&1)" || rc=$?
-    if echo "$out" | grep -q "ThreadSanitizer: data race"; then
+    if grep -q "ThreadSanitizer: data race" <<<"$out"; then
       echo "PROBE_PASS: TSan runtime actively intercepting data races"
       exit 0
     else

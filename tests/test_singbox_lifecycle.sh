@@ -60,7 +60,8 @@ fi
 log_info "Found sing-box binary at: ${SINGBOX_BIN}"
 cp "${SINGBOX_BIN}" "${TEST_DIR}/bin/sing-box"
 chmod +x "${TEST_DIR}/bin/sing-box"
-EXPECTED_SINGBOX_VERSION="$("${TEST_DIR}/bin/sing-box" version | awk '/^sing-box version /{print $3; exit}')"
+SINGBOX_VERSION_OUTPUT="$("${TEST_DIR}/bin/sing-box" version)"
+EXPECTED_SINGBOX_VERSION="$(awk '/^sing-box version /{print $3; exit}' <<<"${SINGBOX_VERSION_OUTPUT}")"
 [ -n "${EXPECTED_SINGBOX_VERSION}" ] || log_fail "无法读取 sing-box 版本"
 
 TEST_API_PORT="${API_PORT:-9080}"
@@ -153,10 +154,10 @@ wait_for_api() {
 status_values_valid() {
     local output="$1"
     local clean
-    clean="$(echo "${output}" | sed -r 's/\x1b\[[0-9;]*m//g')"
-    STATUS_GOROUTINES="$(echo "${clean}" | awk '/Goroutines/{print $NF; exit}')"
-    STATUS_VERSION="$(echo "${clean}" | awk '/Version/{print $NF; exit}')"
-    STATUS_CLASH_MODE="$(echo "${clean}" | awk '/Clash Mode/{print $NF; exit}')"
+    clean="$(sed -r 's/\x1b\[[0-9;]*m//g' <<<"${output}")"
+    STATUS_GOROUTINES="$(awk '/Goroutines/{print $NF; exit}' <<<"${clean}")"
+    STATUS_VERSION="$(awk '/Version/{print $NF; exit}' <<<"${clean}")"
+    STATUS_CLASH_MODE="$(awk '/Clash Mode/{print $NF; exit}' <<<"${clean}")"
     [[ "${STATUS_GOROUTINES}" =~ ^[1-9][0-9]*$ ]] &&
         [ "${STATUS_VERSION}" = "${EXPECTED_SINGBOX_VERSION}" ] &&
         [ "${STATUS_CLASH_MODE}" = "Rule" ]
@@ -220,21 +221,22 @@ fi
 STATUS_OUTPUT=""
 for i in {1..20}; do
     STATUS_OUTPUT="$(./atpd -n status 2>&1)"
-    if echo "${STATUS_OUTPUT}" | grep -q "PID" && status_values_valid "${STATUS_OUTPUT}"; then
+    if grep -q "PID" <<<"${STATUS_OUTPUT}" && status_values_valid "${STATUS_OUTPUT}"; then
         break
     fi
     sleep 0.5
 done
 echo "${STATUS_OUTPUT}"
 
-if echo "${STATUS_OUTPUT}" | grep -q "PID"; then
+if grep -q "PID" <<<"${STATUS_OUTPUT}"; then
     log_pass "Step 1 PASS: atpd 成功拉起 sing-box 并捕获到活跃 PID!"
 else
     dump_logs
     log_fail "Step 1 FAIL: atpd 未能成功拉起 sing-box!"
 fi
 
-GOROUTINES_VALUE="$(echo "${STATUS_OUTPUT}" | sed -r 's/\x1b\[[0-9;]*m//g' | awk '/Goroutines/{print $NF; exit}')"
+STATUS_CLEAN="$(sed -r 's/\x1b\[[0-9;]*m//g' <<<"${STATUS_OUTPUT}")"
+GOROUTINES_VALUE="$(awk '/Goroutines/{print $NF; exit}' <<<"${STATUS_CLEAN}")"
 if [[ "${GOROUTINES_VALUE}" =~ ^[1-9][0-9]*$ ]]; then
     log_pass "Native API SubscribeStatus 返回实时 Goroutines=${GOROUTINES_VALUE}"
 else
@@ -249,14 +251,14 @@ else
     log_fail "Version 未从 Native API 返回真实值"
 fi
 
-if echo "${STATUS_OUTPUT}" | sed -r 's/\x1b\[[0-9;]*m//g' | grep -qE 'Clash Mode[[:space:]]+Rule'; then
+if grep -qE 'Clash Mode[[:space:]]+Rule' <<<"${STATUS_CLEAN}"; then
     log_pass "Native API GetClashModeStatus 返回默认模式 Rule"
 else
     dump_logs
     log_fail "未能通过 Native API 读取默认 Clash mode"
 fi
 
-if echo "${STATUS_OUTPUT}" | grep -qE 'FCM|Netlink Listener|XFRM SA Listener|MONITORS & SENSING'; then
+if grep -qE 'FCM|Netlink Listener|XFRM SA Listener|MONITORS & SENSING' <<<"${STATUS_OUTPUT}"; then
     log_fail "Removed monitor output remains"
 else
     log_pass "Removed monitor output absent"
@@ -315,14 +317,14 @@ log_info "=== [STEP 2/4] 停止测试: 'atpd stop' ==="
 STOP_STATUS=""
 for i in {1..20}; do
     STOP_STATUS="$(./atpd -n status 2>&1)"
-    if echo "${STOP_STATUS}" | grep -q "STOPPED" || echo "${STOP_STATUS}" | grep -q "Daemon stopped"; then
+    if grep -qE "STOPPED|Daemon stopped" <<<"${STOP_STATUS}"; then
         break
     fi
     sleep 0.5
 done
 echo "${STOP_STATUS}"
 
-if echo "${STOP_STATUS}" | grep -q "STOPPED" || echo "${STOP_STATUS}" | grep -q "Daemon stopped"; then
+if grep -qE "STOPPED|Daemon stopped" <<<"${STOP_STATUS}"; then
     log_pass "Step 2 PASS: sing-box 进程与守护中枢已完全平稳停止!"
 else
     dump_logs
@@ -353,14 +355,14 @@ fi
 RESTART_STATUS=""
 for i in {1..20}; do
     RESTART_STATUS="$(./atpd -n status 2>&1)"
-    if echo "${RESTART_STATUS}" | grep -q "PID" && status_values_valid "${RESTART_STATUS}"; then
+    if grep -q "PID" <<<"${RESTART_STATUS}" && status_values_valid "${RESTART_STATUS}"; then
         break
     fi
     sleep 0.5
 done
 echo "${RESTART_STATUS}"
 
-if echo "${RESTART_STATUS}" | grep -q "PID" && status_values_valid "${RESTART_STATUS}"; then
+if grep -q "PID" <<<"${RESTART_STATUS}" && status_values_valid "${RESTART_STATUS}"; then
     log_pass "Step 3 PASS: atpd 成功重启 sing-box 并保持健康运行!"
 else
     dump_logs
@@ -376,14 +378,14 @@ log_info "=== [STEP 4/4] 最终收尾: 'atpd stop' ==="
 FINAL_STATUS=""
 for i in {1..20}; do
     FINAL_STATUS="$(./atpd -n status 2>&1)"
-    if echo "${FINAL_STATUS}" | grep -q "STOPPED" || echo "${FINAL_STATUS}" | grep -q "Daemon stopped"; then
+    if grep -qE "STOPPED|Daemon stopped" <<<"${FINAL_STATUS}"; then
         break
     fi
     sleep 0.5
 done
 echo "${FINAL_STATUS}"
 
-if echo "${FINAL_STATUS}" | grep -q "STOPPED" || echo "${FINAL_STATUS}" | grep -q "Daemon stopped"; then
+if grep -qE "STOPPED|Daemon stopped" <<<"${FINAL_STATUS}"; then
     log_pass "Step 4 PASS: 完整启停、重启闭环生命周期测试全部通过 (100% SUCCESS)!"
 else
     dump_logs

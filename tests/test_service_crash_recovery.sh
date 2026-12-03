@@ -47,10 +47,16 @@ CORE_USER_GROUP="root:root"
 API_PORT=${API_PORT}
 EOF
 
+atpd_is_running() {
+    local status_out
+    status_out="$("${TEST_DIR}/atpd" -c "${CONF_FILE}" status 2>/dev/null || true)"
+    grep -q "RUNNING" <<<"${status_out}"
+}
+
 "${TEST_DIR}/atpd" -c "${CONF_FILE}" start
 for _ in $(seq 1 100); do
     if [ -s "${PID_FILE}" ] && [ -S "${SOCKET_FILE}" ] &&
-       "${TEST_DIR}/atpd" -c "${CONF_FILE}" status 2>/dev/null | grep -q RUNNING; then
+       atpd_is_running; then
         break
     fi
     sleep 0.1
@@ -72,7 +78,7 @@ for _ in $(seq 1 100); do
            [ "${NEW_SINGBOX_PID}" != "${OLD_SINGBOX_PID}" ] &&
            kill -0 "${NEW_SINGBOX_PID}" 2>/dev/null &&
            [ "$(cat "/proc/${NEW_SINGBOX_PID}/comm" 2>/dev/null || true)" = "sing-box" ] &&
-           "${TEST_DIR}/atpd" -c "${CONF_FILE}" status 2>/dev/null | grep -q RUNNING &&
+           atpd_is_running &&
            [ "$(sed -n '1p' "${PID_FILE}" 2>/dev/null || true)" = "${ATPD_PID}" ]; then
             break
         fi
