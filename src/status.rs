@@ -104,7 +104,7 @@ pub struct StatusSnapshot {
     pub singbox_thread_count: i32,
     pub singbox_rss_kb: i64,
     pub singbox_hwm_kb: i64,
-    pub singbox_cpu_percent: f64,
+    pub singbox_cpu_tenths: i32,
 
     pub vpn: crate::context::VpnSnapshot,
     pub traffic_available: bool,
@@ -139,7 +139,7 @@ impl Default for StatusSnapshot {
             singbox_thread_count: -1,
             singbox_rss_kb: -1,
             singbox_hwm_kb: -1,
-            singbox_cpu_percent: -1.0,
+            singbox_cpu_tenths: -1,
             vpn: crate::context::VpnSnapshot {
                 state: crate::context::VpnState::Idle,
                 if_id: 0,
@@ -199,7 +199,7 @@ fn copy_truncated(dst: &mut [u8], s: &str) {
 struct CpuCacheEntry {
     pid: i32,
     starttime_ticks: u64,
-    last_total: f64,
+    last_cpu_ticks: u64,
     last_time_ms: u64,
 }
 
@@ -225,17 +225,17 @@ fn read_proc_stat(pid: i32) -> Option<(u64, u64, u64)> {
     Some((utime, stime, starttime))
 }
 
-pub fn get_process_cpu_percent(pid: i32) -> f64 {
+pub fn get_process_cpu_tenths(pid: i32) -> i32 {
     // SAFETY: sysconf with _SC_CLK_TCK is a valid POSIX query.
     let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     if ticks_per_sec <= 0 {
-        return 0.0;
+        return 0;
     }
     let (utime, stime, starttime) = match read_proc_stat(pid) {
         Some(vals) => vals,
-        None => return 0.0,
+        None => return 0,
     };
-    let total_time = (utime + stime) as f64 / (ticks_per_sec as f64);
+    let total_ticks = utime.saturating_add(stime);
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -251,30 +251,51 @@ pub fn get_process_cpu_percent(pid: i32) -> f64 {
     if let Some(entry) = cache_guard.iter_mut().find(|e| e.pid == pid) {
         if entry.starttime_ticks != starttime {
             entry.starttime_ticks = starttime;
-            entry.last_total = total_time;
+            entry.last_cpu_ticks = total_ticks;
             entry.last_time_ms = now;
-            return 0.0;
+            return 0;
         }
-        let mut cpu_percent = 0.0;
+        let mut cpu_tenths = 0;
         if entry.last_time_ms > 0 && now > entry.last_time_ms {
-            let elapsed = (now - entry.last_time_ms) as f64 / 1000.0;
-            if elapsed > 0.0 {
-                cpu_percent =
-                    (((total_time - entry.last_total) / elapsed) * 100.0).clamp(0.0, 100.0);
+            let delta_ticks = total_ticks.saturating_sub(entry.last_cpu_ticks) as u128;
+            let elapsed_ms = (now - entry.last_time_ms) as u128;
+            let denom = (ticks_per_sec as u128) * elapsed_ms;
+            if let Some(q) = (delta_ticks * 1_000_000 + denom / 2).checked_div(denom) {
+                cpu_tenths = q.min(1000) as i32;
             }
         }
-        entry.last_total = total_time;
+        entry.last_cpu_ticks = total_ticks;
         entry.last_time_ms = now;
-        cpu_percent
+        cpu_tenths
     } else {
         cache_guard.push(CpuCacheEntry {
             pid,
             starttime_ticks: starttime,
-            last_total: total_time,
+            last_cpu_ticks: total_ticks,
             last_time_ms: now,
         });
-        0.0
+        0
     }
+}
+
+fn parse_uptime_ms(s: &str) -> Option<u64> {
+    let (secs_str, frac_str) = match s.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (s, ""),
+    };
+    let secs: u64 = secs_str.parse().ok()?;
+    let mut frac_ms: u64 = 0;
+    let mut scale = 100u64;
+    for &b in frac_str.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        if scale > 0 {
+            frac_ms += ((b - b'0') as u64) * scale;
+            scale /= 10;
+        }
+    }
+    Some(secs.saturating_mul(1000).saturating_add(frac_ms))
 }
 
 pub fn get_process_uptime_sec(pid: i32) -> i32 {
@@ -291,17 +312,17 @@ pub fn get_process_uptime_sec(pid: i32) -> i32 {
         Ok(c) => c,
         Err(_) => return 0,
     };
-    let uptime_sec = match uptime_content
+    let uptime_ms = match uptime_content
         .split_ascii_whitespace()
         .next()
-        .and_then(|s| s.parse::<f64>().ok())
+        .and_then(parse_uptime_ms)
     {
-        Some(sec) => sec,
+        Some(ms) => ms,
         None => return 0,
     };
-    let process_start = start_time as f64 / ticks_per_sec as f64;
-    let elapsed = (uptime_sec - process_start) as i32;
-    elapsed.max(0)
+    let process_start_ms = (start_time as u128) * 1000 / (ticks_per_sec as u128);
+    let elapsed_sec = ((uptime_ms as u128).saturating_sub(process_start_ms)) / 1000;
+    elapsed_sec.min(i32::MAX as u128) as i32
 }
 
 pub fn get_process_fd_count(pid: i32) -> i32 {
@@ -479,7 +500,7 @@ pub fn collect(
         out.singbox_uptime_sec = get_process_uptime_sec(out.singbox_pid);
         out.singbox_fd_count = get_process_fd_count(out.singbox_pid);
         out.singbox_thread_count = get_process_threads(out.singbox_pid);
-        out.singbox_cpu_percent = get_process_cpu_percent(out.singbox_pid);
+        out.singbox_cpu_tenths = get_process_cpu_tenths(out.singbox_pid);
         let (rss, hwm) = read_process_memory(out.singbox_pid);
         out.singbox_rss_kb = rss;
         out.singbox_hwm_kb = hwm;
@@ -566,7 +587,7 @@ mod tests {
         assert_eq!(get_process_uptime_sec(-1), 0);
         assert_eq!(get_process_fd_count(-1), 0);
         assert_eq!(get_process_threads(-1), 0);
-        assert_eq!(get_process_cpu_percent(-1), 0.0);
+        assert_eq!(get_process_cpu_tenths(-1), 0);
         assert_eq!(read_process_memory(-1), (-1, -1));
         assert!(read_interface_traffic("").is_none());
     }

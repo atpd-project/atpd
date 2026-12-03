@@ -177,7 +177,7 @@ impl ClashClient {
 
     pub fn get_version(&self) -> Result<String, ClientError> {
         let (_, body) = self.request("GET", "/version", None)?;
-        let doc: serde_json::Value = serde_json::from_slice(&body)
+        let doc = crate::utils::json::parse_slice(&body)
             .map_err(|e| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
         let ver = doc
             .get("version")
@@ -198,7 +198,7 @@ impl ClashClient {
 
     pub fn get_clash_mode_status(&self) -> Result<SingboxClashModeStatus, ClientError> {
         let (_, body) = self.request("GET", "/configs", None)?;
-        let doc: serde_json::Value = serde_json::from_slice(&body)
+        let doc = crate::utils::json::parse_slice(&body)
             .map_err(|e| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
 
         let current_mode = doc
@@ -233,7 +233,9 @@ impl ClashClient {
         if mode.is_empty() {
             return Err(ClientError::InvalidMode("empty mode".to_string()));
         }
-        let payload = serde_json::json!({ "mode": mode }).to_string();
+        let mut payload = String::from("{\"mode\":");
+        crate::utils::json::push_escaped_string(&mut payload, mode);
+        payload.push('}');
         let _ = self.request("PATCH", "/configs", Some(payload.as_bytes()))?;
         Ok(())
     }

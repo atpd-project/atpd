@@ -382,7 +382,7 @@ fn sync_from_singbox_json(cfg: &mut Config, presence: &ConfigPresence) -> Result
     let content = std::fs::read_to_string(&conf_path)
         .map_err(|e| ConfigError::Json(format!("{}: {}", conf_path.display(), e)))?;
 
-    let doc: serde_json::Value = match serde_json::from_str(&content) {
+    let doc = match crate::utils::json::parse_str(&content) {
         Ok(v) => v,
         Err(e) => return Err(ConfigError::Json(e.to_string())),
     };

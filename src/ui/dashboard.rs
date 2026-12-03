@@ -27,13 +27,18 @@ pub fn format_uptime(seconds: i32) -> String {
     }
 }
 
+fn format_scaled(value: u64, unit: u64, suffix: &str) -> String {
+    let hundredths = ((value as u128) * 100 + (unit as u128) / 2) / (unit as u128);
+    format!("{}.{:02} {}", hundredths / 100, hundredths % 100, suffix)
+}
+
 pub fn format_kb(kb: i64) -> String {
     if kb < 0 {
         "N/A".to_string()
     } else if kb >= 1024 * 1024 {
-        format!("{:.2} GB", kb as f64 / (1024.0 * 1024.0))
+        format_scaled(kb as u64, 1024 * 1024, "GB")
     } else if kb >= 1024 {
-        format!("{:.2} MB", kb as f64 / 1024.0)
+        format_scaled(kb as u64, 1024, "MB")
     } else {
         format!("{} KB", kb)
     }
@@ -41,11 +46,11 @@ pub fn format_kb(kb: i64) -> String {
 
 pub fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
-        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+        format_scaled(bytes, 1024 * 1024 * 1024, "GB")
     } else if bytes >= 1024 * 1024 {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+        format_scaled(bytes, 1024 * 1024, "MB")
     } else if bytes >= 1024 {
-        format!("{:.2} KB", bytes as f64 / 1024.0)
+        format_scaled(bytes, 1024, "KB")
     } else {
         format!("{} B", bytes)
     }
@@ -145,10 +150,14 @@ fn render_proxy<W: std::fmt::Write>(
     let uptime = format_uptime(snapshot.singbox_uptime_sec);
     let rss = format_kb(snapshot.singbox_rss_kb);
     let hwm = format_kb(snapshot.singbox_hwm_kb);
-    let cpu = if snapshot.singbox_cpu_percent < 0.0 {
+    let cpu = if snapshot.singbox_cpu_tenths < 0 {
         "N/A".to_string()
     } else {
-        format!("{:.1}%", snapshot.singbox_cpu_percent)
+        format!(
+            "{}.{}%",
+            snapshot.singbox_cpu_tenths / 10,
+            snapshot.singbox_cpu_tenths % 10
+        )
     };
     let threads = format_int(snapshot.singbox_thread_count);
     let fds = format_int(snapshot.singbox_fd_count);
@@ -453,7 +462,7 @@ mod tests {
             singbox_thread_count: -1,
             singbox_rss_kb: -1,
             singbox_hwm_kb: -1,
-            singbox_cpu_percent: -1.0,
+            singbox_cpu_tenths: -1,
             atpd_uptime_sec: -1,
             atpd_fd_count: -1,
             atpd_thread_count: -1,
@@ -468,6 +477,10 @@ mod tests {
 
     #[test]
     fn test_status_render_c_golden_mirrored() {
+        assert_eq!(format_kb(512), "512 KB");
+        assert_eq!(format_kb(1024), "1.00 MB");
+        assert_eq!(format_kb(1024 * 1024), "1.00 GB");
+        assert_eq!(format_bytes(123_456_789), "117.74 MB");
         // Mirrors tests/test_status_render.c main()
         let first = render_with_pid(10101);
         let second = render_with_pid(20202);
