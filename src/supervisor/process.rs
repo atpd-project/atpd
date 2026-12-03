@@ -474,16 +474,16 @@ pub fn service_validate_config_for_core(
     if !Path::new(bin_path).is_file() {
         return Err(SupervisorError::BinaryNotFound(bin_path.to_string()));
     }
+    rustix::fs::access(bin_path, rustix::fs::Access::EXEC_OK).map_err(|e| {
+        SupervisorError::ConfigValidationFailed(format!(
+            "{} binary is not executable ({}): {}",
+            core.bin_name(),
+            bin_path,
+            io::Error::from(e)
+        ))
+    })?;
 
     if core == ResolvedCore::Honk {
-        rustix::fs::access(bin_path, rustix::fs::Access::EXEC_OK).map_err(|e| {
-            SupervisorError::ConfigValidationFailed(format!(
-                "honk-core binary is not executable ({}): {}",
-                bin_path,
-                io::Error::from(e)
-            ))
-        })?;
-
         let custom_conf = service_args_custom_config_path(service_args)?;
         let effective_conf = match custom_conf.as_deref() {
             Some(p) if !p.is_empty() => p,

@@ -246,11 +246,10 @@ impl App {
             return Err(io::Error::other("Failed to publish RUNNING state"));
         }
 
-        let datapath_desc = match self.supervisor.core {
-            ResolvedCore::SingBox => "sing-box owns the ebpf-in datapath",
-            ResolvedCore::Honk => "honk owns the eBPF datapath",
-        };
-        crate::log_info!("ATPD control plane active; {}", datapath_desc);
+        crate::log_info!(
+            "ATPD control plane active; {}",
+            self.supervisor.core.spec().datapath_desc
+        );
         crate::log_info!("ATPD control-plane Reactor running, entering event loop");
         self.notify_startup(0);
         Ok(())

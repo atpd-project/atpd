@@ -88,10 +88,7 @@ impl ApiClient {
     }
 
     pub fn api_ready(&self) -> bool {
-        match self {
-            ApiClient::SingBox(c) => c.get_status().is_ok(),
-            ApiClient::Honk(c) => c.health_check().is_ok(),
-        }
+        self.get_status().is_ok()
     }
 
     pub fn get_status(&self) -> Result<SingboxStatus, ClientError> {
