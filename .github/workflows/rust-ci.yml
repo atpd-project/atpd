@@ -40,7 +40,7 @@ env:
   RELEASE_NIGHTLY: nightly-2026-10-20
   RELEASE_SIZE_RUSTFLAGS: -Z unstable-options -C panic=immediate-abort -C force-unwind-tables=no -Z location-detail=none
   # honk-core built from a release tag: release assets are Android/bionic only and cannot run here.
-  HONK_REPO: https://github.com/yapixel/honk.git
+  HONK_REPO: https://github.com/atpd-project/honk.git
   HONK_TAG: v0.1.0-beta.8
   # Same reF1nd build atpd's integration lane uses.
   SINGBOX_URL: https://github.com/reF1nd/sing-box-releases/releases/download/v1.14.0-reF1nd.1/sing-box-1.14.0-reF1nd.1-linux-arm64-glibc.tar.gz
