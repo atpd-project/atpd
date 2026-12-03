@@ -58,14 +58,15 @@ pub fn merge_uid_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
 
 /// Parses UID values and range strings from JSON.
 pub fn parse_uid_ranges(
-    uids: Option<&serde_json::Value>,
-    ranges: Option<&serde_json::Value>,
+    uids: Option<&crate::utils::json::JsonValue>,
+    ranges: Option<&crate::utils::json::JsonValue>,
 ) -> Option<Vec<(u32, u32)>> {
+    use crate::utils::json::JsonValue;
     let mut raw_ranges = Vec::new();
 
     if let Some(uids_val) = uids {
         match uids_val {
-            serde_json::Value::Array(arr) => {
+            JsonValue::Array(arr) => {
                 for v in arr {
                     if let Some(u) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
                         raw_ranges.push((u, u));
@@ -74,8 +75,8 @@ pub fn parse_uid_ranges(
                     }
                 }
             }
-            serde_json::Value::Number(num) => {
-                if let Some(u) = num.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            JsonValue::Number(_) => {
+                if let Some(u) = uids_val.as_u64().and_then(|n| u32::try_from(n).ok()) {
                     raw_ranges.push((u, u));
                 }
             }
@@ -85,7 +86,7 @@ pub fn parse_uid_ranges(
 
     if let Some(ranges_val) = ranges {
         match ranges_val {
-            serde_json::Value::Array(arr) => {
+            JsonValue::Array(arr) => {
                 for v in arr {
                     if let Some(s) = v.as_str() {
                         if let Some(pair) = parse_single_range(s) {
@@ -98,7 +99,7 @@ pub fn parse_uid_ranges(
                     }
                 }
             }
-            serde_json::Value::String(s) => {
+            JsonValue::String(s) => {
                 if let Some(pair) = parse_single_range(s) {
                     raw_ranges.push(pair);
                 }
@@ -139,7 +140,7 @@ fn parse_single_range(s: &str) -> Option<(u32, u32)> {
 
 /// Inspects sing-box `config.json` content to determine the appropriate `Ipv6LeakGuard`.
 pub fn ipv6_leak_guard_from_config(config_json_content: &str) -> Option<Ipv6LeakGuard> {
-    let doc: serde_json::Value = serde_json::from_str(config_json_content).ok()?;
+    let doc = crate::utils::json::parse_str(config_json_content).ok()?;
     let root = doc.as_object()?;
 
     let inbounds = root.get("inbounds").and_then(|v| v.as_array())?;
@@ -192,12 +193,12 @@ pub fn ipv6_leak_guard_from_config(config_json_content: &str) -> Option<Ipv6Leak
         let tag = obj.get("tag").and_then(|v| v.as_str());
         if itype == Some("tun") || tag == Some("tun-in") {
             let mut has_ipv6 = false;
-            let check_addrs = |val: Option<&serde_json::Value>| -> bool {
+            let check_addrs = |val: Option<&crate::utils::json::JsonValue>| -> bool {
                 match val {
-                    Some(serde_json::Value::Array(arr)) => arr
+                    Some(crate::utils::json::JsonValue::Array(arr)) => arr
                         .iter()
                         .any(|v| v.as_str().is_some_and(|s| s.contains(':'))),
-                    Some(serde_json::Value::String(s)) => s.contains(':'),
+                    Some(crate::utils::json::JsonValue::String(s)) => s.contains(':'),
                     _ => false,
                 }
             };
@@ -446,7 +447,7 @@ fn guard_from_config_file(conf_path: &str) -> io::Result<Option<Ipv6LeakGuard>> 
             return Ok(guard.clone());
         }
     }
-    serde_json::from_str::<serde_json::Value>(&content)
+    crate::utils::json::parse_str(&content)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let guard = ipv6_leak_guard_from_config(&content);
     *cache = Some((content, guard.clone()));
@@ -560,8 +561,10 @@ mod tests {
 
     #[test]
     fn test_parse_uid_ranges() {
-        let uids = serde_json::json!([10001, 10002, 10005]);
-        let ranges = serde_json::json!(["10010:10020", "10015:10030", "10040-10050"]);
+        let uids = crate::utils::json::parse_str("[10001, 10002, 10005]").unwrap();
+        let ranges =
+            crate::utils::json::parse_str(r#"["10010:10020", "10015:10030", "10040-10050"]"#)
+                .unwrap();
         let parsed = parse_uid_ranges(Some(&uids), Some(&ranges)).unwrap();
         assert_eq!(
             parsed,
