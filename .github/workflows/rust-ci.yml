@@ -36,6 +36,9 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned nightly + build-std (optimize_for_size + immediate-abort) cuts release binary size by >50%.
+  RELEASE_NIGHTLY: nightly-2026-10-20
+  RELEASE_SIZE_RUSTFLAGS: -Z unstable-options -C panic=immediate-abort -C force-unwind-tables=no -Z location-detail=none
   # honk-core built from a release tag: release assets are Android/bionic only and cannot run here.
   HONK_REPO: https://github.com/yapixel/honk.git
   HONK_TAG: v0.1.0-beta.8
@@ -160,7 +163,10 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustup toolchain install "$RELEASE_NIGHTLY" --profile minimal --component rust-src
 
       - name: Clippy & Test
         run: |
@@ -168,7 +174,13 @@ jobs:
           cargo test
 
       - name: Build Native Release Binary
-        run: cargo build --release --locked
+        run: |
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$RELEASE_SIZE_RUSTFLAGS" \
+          cargo +"$RELEASE_NIGHTLY" build --release --locked --target aarch64-unknown-linux-gnu \
+            -Z build-std=std,panic_abort \
+            -Z build-std-features=optimize_for_size
+          mkdir -p target/release
+          cp target/aarch64-unknown-linux-gnu/release/atpd target/release/atpd
 
       - name: Verify Version Metadata & Clean Tree
         id: version-meta
@@ -185,7 +197,7 @@ jobs:
           echo "atp_version=${PROD_VER}" >> "$GITHUB_OUTPUT"
           echo "full_version=${FULL_VER}" >> "$GITHUB_OUTPUT"
           echo "native_binary_size=$(du -h ./target/release/atpd | cut -f1)" >> "$GITHUB_OUTPUT"
-          echo "native_compiler_ver=$(rustc --version | cut -d' ' -f1-2)" >> "$GITHUB_OUTPUT"
+          echo "native_compiler_ver=$(rustc +"$RELEASE_NIGHTLY" --version | cut -d' ' -f1-2)" >> "$GITHUB_OUTPUT"
 
       - name: Verify Binary Architecture
         run: |
@@ -235,13 +247,16 @@ jobs:
           rm -f /tmp/ndk.zip
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --target aarch64-linux-android && rustup default stable
+        run: rustup toolchain install "$RELEASE_NIGHTLY" --profile minimal --component rust-src && rustup default "$RELEASE_NIGHTLY"
 
       - name: Build Bionic Release Binary
         id: bionic-meta
         run: |
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${HOME}/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
-          cargo build --release --locked --target aarch64-linux-android
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${RELEASE_SIZE_RUSTFLAGS} -C link-arg=-Wl,-z,max-page-size=16384"
+          cargo build --release --locked --target aarch64-linux-android \
+            -Z build-std=std,panic_abort \
+            -Z build-std-features=optimize_for_size
           echo "bionic_binary_size=$(du -h target/aarch64-linux-android/release/atpd | cut -f1)" >> "$GITHUB_OUTPUT"
           echo "bionic_compiler_ver=$(rustc --version | cut -d' ' -f1-2) + NDK ${NDK_VERSION} API ${ANDROID_API}" >> "$GITHUB_OUTPUT"
 
