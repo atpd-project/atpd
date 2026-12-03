@@ -2,7 +2,7 @@
 
 **Target Repository:** `/home/ezhang/atpd` (`https://github.com/atpd-project/atpd`)
 **Base Branch:** `main` (`1d8ba61c`), implemented on a new branch `feat/honk-support` (leaving `feat/responsive-status-dashboard` untouched).
-**Reference Core:** `https://github.com/yapixel/honk` (`android` branch, `honk-core` binary).
+**Reference Core:** `https://github.com/atpd-project/honk` (`android` branch, `honk-core` binary).
 
 ---
 
@@ -23,7 +23,7 @@ Enable `atpd` to launch, supervise, health-check, and display status for `honk` 
 - Supporting `honk`'s opt-in Native HTTP API (`/api/v1/*`) or WebSocket streaming (`/traffic`, `/memory`).
 - Full `.dae` AST/routing parsing (only minimal `experimental.clash_api` extraction).
 - Running `honk-core android-check` during every `atpd start` preflight (it loads kernel eBPF programs and ignores config files).
-- Modifying `/home/ezhang/atpd-rust` or `yapixel/honk`.
+- Modifying `/home/ezhang/atpd-rust` or `atpd-project/honk`.
 
 ### Anti-Goals
 - Breaking existing `sing-box` defaults, CLI arguments, gRPC-Web API, or unit/smoke tests.
