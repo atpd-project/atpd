@@ -22,6 +22,11 @@ defaults:
   run:
     shell: bash
 
+env:
+  # Pinned nightly + build-std (optimize_for_size + immediate-abort) cuts release binary size by >50%.
+  RELEASE_NIGHTLY: nightly-2026-10-20
+  RELEASE_SIZE_RUSTFLAGS: -Z unstable-options -C panic=immediate-abort -C force-unwind-tables=no -Z location-detail=none
+
 jobs:
   # ============================================================================
   # Build Android Bionic ARM64 Release Binary (the only shipped artifact)
@@ -61,13 +66,16 @@ jobs:
           rm -f /tmp/ndk.zip
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --target aarch64-linux-android && rustup default stable
+        run: rustup toolchain install "$RELEASE_NIGHTLY" --profile minimal --component rust-src && rustup default "$RELEASE_NIGHTLY"
 
       - name: Build Bionic Release
         id: bionic-meta
         run: |
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${HOME}/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
-          cargo build --release --locked --target aarch64-linux-android
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${RELEASE_SIZE_RUSTFLAGS} -C link-arg=-Wl,-z,max-page-size=16384"
+          cargo build --release --locked --target aarch64-linux-android \
+            -Z build-std=std,panic_abort \
+            -Z build-std-features=optimize_for_size
           mkdir -p dist-bionic
           cp target/aarch64-linux-android/release/atpd dist-bionic/atpd
           echo "atp_version=$(cat VERSION 2>/dev/null || sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
