@@ -3,7 +3,6 @@
 //! Mirrors `src/status_render.c` as pure string builders.
 //! Produces byte-identical output to C for the same snapshot and terminal parameters.
 
-use crate::config::ResolvedCore;
 use crate::status::StatusSnapshot;
 use crate::supervisor::ServiceState;
 use crate::ui::{UiRenderCtx, COLOR_GREEN, COLOR_RED, COLOR_YELLOW};
@@ -189,11 +188,11 @@ fn render_api<W: std::fmt::Write>(
     ui: &mut UiRenderCtx<W>,
     snapshot: &StatusSnapshot,
 ) -> std::fmt::Result {
-    let api_label = match snapshot.core_type {
-        ResolvedCore::SingBox => "Native API",
-        ResolvedCore::Honk => "Clash API",
-    };
-    let api = format!("{} (Port {})", api_label, snapshot.api_port);
+    let api = format!(
+        "{} (Port {})",
+        snapshot.core_type.spec().api_label,
+        snapshot.api_port
+    );
     let clash_mode = if snapshot.native_api.clash_mode_valid {
         snapshot.native_api.clash_mode_str()
     } else {
@@ -328,11 +327,13 @@ pub fn status_render_summary<W: std::fmt::Write>(
     }
     writeln!(out, ", uptime {}, RSS {}", atpd_uptime, atpd_rss)?;
 
-    let (core_label, datapath_label) = match snapshot.core_type {
-        ResolvedCore::SingBox => ("sing-box:", "sing-box ebpf inbound"),
-        ResolvedCore::Honk => ("honk:    ", "honk eBPF datapath"),
-    };
-    write!(out, "  {}  {}", core_label, service_display_state(snapshot))?;
+    let spec = snapshot.core_type.spec();
+    write!(
+        out,
+        "  {}  {}",
+        spec.summary_label,
+        service_display_state(snapshot)
+    )?;
     if snapshot.singbox_pid > 0 {
         write!(out, " (PID: {})", snapshot.singbox_pid)?;
     }
@@ -353,7 +354,7 @@ pub fn status_render_summary<W: std::fmt::Write>(
             writeln!(out, "  TCP Cong:  {}", cong)?;
         }
     }
-    writeln!(out, "  Data path: {}", datapath_label)?;
+    writeln!(out, "  Data path: {}", spec.summary_datapath)?;
     Ok(())
 }
 

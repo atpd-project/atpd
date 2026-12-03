@@ -55,17 +55,18 @@ impl From<ProtoError> for ClientError {
 }
 
 #[derive(Debug, Clone)]
-pub struct Client {
-    host: String,
-    port: u16,
-    secret: String,
-    timeout: Duration,
+pub(super) struct HttpEndpoint {
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) secret: String,
+    pub(super) timeout: Duration,
 }
 
-impl Client {
-    pub fn new(
+impl HttpEndpoint {
+    pub(super) fn new(
         host: &str,
         port: u16,
+        default_port: u16,
         secret: &str,
         timeout: Duration,
     ) -> Result<Self, ClientError> {
@@ -80,13 +81,97 @@ impl Client {
             .parse::<Ipv4Addr>()
             .map_err(|_| ClientError::InvalidHost(clean_host.to_string()))?;
 
-        let effective_port = if port > 0 { port } else { DEFAULT_API_PORT };
+        let effective_port = if port > 0 { port } else { default_port };
 
         Ok(Self {
             host: clean_host.to_string(),
             port: effective_port,
             secret: secret.to_string(),
             timeout,
+        })
+    }
+
+    fn connect(&self) -> Result<TcpStream, ClientError> {
+        let ip = self
+            .host
+            .parse::<Ipv4Addr>()
+            .map_err(|_| ClientError::InvalidHost(self.host.clone()))?;
+        let addr = SocketAddr::V4(SocketAddrV4::new(ip, self.port));
+        let stream = TcpStream::connect_timeout(&addr, self.timeout)?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+        Ok(stream)
+    }
+
+    pub(super) fn exchange<T>(
+        &self,
+        method: &str,
+        path: &str,
+        extra_headers: &str,
+        body: Option<&[u8]>,
+        max_bytes: usize,
+        mut try_parse: impl FnMut(&[u8], bool) -> Result<Option<T>, ClientError>,
+    ) -> Result<T, ClientError> {
+        let mut stream = self.connect()?;
+
+        let mut req = Vec::with_capacity(512 + body.map_or(0, |b| b.len()));
+        req.extend_from_slice(
+            format!(
+                "{} {} HTTP/1.1\r\nHost: {}:{}\r\n{}",
+                method, path, self.host, self.port, extra_headers
+            )
+            .as_bytes(),
+        );
+        if !self.secret.is_empty() {
+            req.extend_from_slice(format!("Authorization: Bearer {}\r\n", self.secret).as_bytes());
+        }
+        if let Some(payload) = body {
+            req.extend_from_slice(format!("Content-Length: {}\r\n", payload.len()).as_bytes());
+        }
+        req.extend_from_slice(b"Connection: close\r\n\r\n");
+        if let Some(payload) = body {
+            req.extend_from_slice(payload);
+        }
+
+        stream.write_all(&req)?;
+
+        let mut raw = Vec::with_capacity(4096.min(max_bytes));
+        let mut tmp = [0u8; 4096];
+
+        while raw.len() < max_bytes {
+            let n = match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ClientError::Io(e)),
+            };
+            if raw.len().saturating_add(n) > max_bytes {
+                return Err(ClientError::Proto(ProtoError::BufferOverflow));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if let Some(parsed) = try_parse(&raw, false)? {
+                return Ok(parsed);
+            }
+        }
+
+        try_parse(&raw, true)?.ok_or(ClientError::IncompleteResponse)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    endpoint: HttpEndpoint,
+}
+
+impl Client {
+    pub fn new(
+        host: &str,
+        port: u16,
+        secret: &str,
+        timeout: Duration,
+    ) -> Result<Self, ClientError> {
+        Ok(Self {
+            endpoint: HttpEndpoint::new(host, port, DEFAULT_API_PORT, secret, timeout)?,
         })
     }
 
@@ -104,66 +189,17 @@ impl Client {
         )
     }
 
-    fn socket_addr(&self) -> Result<SocketAddr, ClientError> {
-        let ip = self
-            .host
-            .parse::<Ipv4Addr>()
-            .map_err(|_| ClientError::InvalidHost(self.host.clone()))?;
-        Ok(SocketAddr::V4(SocketAddrV4::new(ip, self.port)))
-    }
-
-    fn connect(&self) -> Result<TcpStream, ClientError> {
-        let addr = self.socket_addr()?;
-        let stream = TcpStream::connect_timeout(&addr, self.timeout)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-        Ok(stream)
-    }
-
     /// Retrieve telemetry sample via SubscribeStatus RPC.
     /// Mirrors `singbox_api_get_status` in singbox_api.c.
     pub fn get_status(&self) -> Result<SingboxStatus, ClientError> {
-        let mut stream = self.connect()?;
-
-        let mut req = Vec::with_capacity(512);
-        req.extend_from_slice(
-            format!(
-                "POST /daemon.StartedService/SubscribeStatus HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/grpc-web+proto\r\nX-Grpc-Web: 1\r\nAccept: application/grpc-web+proto\r\nContent-Length: 11\r\nUser-Agent: ATPd-Native/2.0\r\n",
-                self.host, self.port
-            )
-            .as_bytes(),
-        );
-
-        if !self.secret.is_empty() {
-            req.extend_from_slice(format!("Authorization: Bearer {}\r\n", self.secret).as_bytes());
-        }
-        req.extend_from_slice(b"Connection: close\r\n\r\n");
-        req.extend_from_slice(&SUBSCRIBE_STATUS_REQUEST_FRAME);
-
-        stream.write_all(&req)?;
-
-        let mut buf = [0u8; 4096];
-        let mut used = 0;
-
-        while used < buf.len() {
-            let n = match stream.read(&mut buf[used..]) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(ClientError::Io(e)),
-            };
-            used += n;
-
-            if let Some(status) = proto::parse_grpc_web_response(&buf[..used])? {
-                return Ok(status);
-            }
-        }
-
-        if let Some(status) = proto::parse_grpc_web_response(&buf[..used])? {
-            Ok(status)
-        } else {
-            Err(ClientError::IncompleteResponse)
-        }
+        self.endpoint.exchange(
+            "POST",
+            "/daemon.StartedService/SubscribeStatus",
+            "Content-Type: application/grpc-web+proto\r\nX-Grpc-Web: 1\r\nAccept: application/grpc-web+proto\r\nUser-Agent: ATPd-Native/2.0\r\n",
+            Some(&SUBSCRIBE_STATUS_REQUEST_FRAME),
+            4096,
+            |buf, _| Ok(proto::parse_grpc_web_response(buf)?),
+        )
     }
 
     /// Perform a unary gRPC-Web RPC over HTTP/1.1.
@@ -173,52 +209,20 @@ impl Client {
             return Err(ClientError::Proto(ProtoError::ValueOutOfRange));
         }
 
-        let mut stream = self.connect()?;
-        let total_body_len = request_payload.len() + 5;
-
-        let mut req = Vec::with_capacity(512 + total_body_len);
-        req.extend_from_slice(
-            format!(
-                "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/grpc-web+proto\r\nX-Grpc-Web: 1\r\nAccept: application/grpc-web+proto\r\nContent-Length: {}\r\nUser-Agent: ATPd-Native/2.0\r\n",
-                path, self.host, self.port, total_body_len
-            )
-            .as_bytes(),
-        );
-
-        if !self.secret.is_empty() {
-            req.extend_from_slice(format!("Authorization: Bearer {}\r\n", self.secret).as_bytes());
-        }
-        req.extend_from_slice(b"Connection: close\r\n\r\n");
-
         // 5-byte gRPC-Web frame header: [flags (0x00), 4-byte big endian message length]
-        req.push(0x00);
-        req.extend_from_slice(&(request_payload.len() as u32).to_be_bytes());
-        req.extend_from_slice(request_payload);
+        let mut framed = Vec::with_capacity(5 + request_payload.len());
+        framed.push(0x00);
+        framed.extend_from_slice(&(request_payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(request_payload);
 
-        stream.write_all(&req)?;
-
-        let mut buf = [0u8; 8192];
-        let mut used = 0;
-
-        while used < buf.len() {
-            let n = match stream.read(&mut buf[used..]) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(ClientError::Io(e)),
-            };
-            used += n;
-
-            if let Some(frame) = proto::extract_unary_frame(&buf[..used])? {
-                return Ok(frame.to_vec());
-            }
-        }
-
-        if let Some(frame) = proto::extract_unary_frame(&buf[..used])? {
-            Ok(frame.to_vec())
-        } else {
-            Err(ClientError::IncompleteResponse)
-        }
+        self.endpoint.exchange(
+            "POST",
+            path,
+            "Content-Type: application/grpc-web+proto\r\nX-Grpc-Web: 1\r\nAccept: application/grpc-web+proto\r\nUser-Agent: ATPd-Native/2.0\r\n",
+            Some(&framed),
+            8192,
+            |buf, _| Ok(proto::extract_unary_frame(buf)?.map(|f| f.to_vec())),
+        )
     }
 
     /// Query version via GetVersion RPC.

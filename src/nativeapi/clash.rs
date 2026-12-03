@@ -1,21 +1,17 @@
 //! Blocking HTTP/1.1 JSON client for `honk` Clash-compatible REST API.
 
-use super::client::{ClientError, DEFAULT_API_HOST};
+use super::client::{ClientError, HttpEndpoint};
 use super::proto::ProtoError;
 use super::status::{SingboxClashModeStatus, SingboxStatus, SINGBOX_MAX_CLASH_MODES};
 use crate::config::DEFAULT_HONK_API_PORT;
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::io;
 use std::time::Duration;
 
 const MAX_CLASH_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ClashClient {
-    host: String,
-    port: u16,
-    secret: String,
-    timeout: Duration,
+    endpoint: HttpEndpoint,
 }
 
 impl ClashClient {
@@ -25,40 +21,9 @@ impl ClashClient {
         secret: &str,
         timeout: Duration,
     ) -> Result<Self, ClientError> {
-        let clean_host = if host.is_empty() {
-            DEFAULT_API_HOST
-        } else {
-            host
-        };
-
-        clean_host
-            .parse::<Ipv4Addr>()
-            .map_err(|_| ClientError::InvalidHost(clean_host.to_string()))?;
-
-        let effective_port = if port > 0 {
-            port
-        } else {
-            DEFAULT_HONK_API_PORT as u16
-        };
-
         Ok(Self {
-            host: clean_host.to_string(),
-            port: effective_port,
-            secret: secret.to_string(),
-            timeout,
+            endpoint: HttpEndpoint::new(host, port, DEFAULT_HONK_API_PORT as u16, secret, timeout)?,
         })
-    }
-
-    fn connect(&self) -> Result<TcpStream, ClientError> {
-        let ip = self
-            .host
-            .parse::<Ipv4Addr>()
-            .map_err(|_| ClientError::InvalidHost(self.host.clone()))?;
-        let addr = SocketAddr::V4(SocketAddrV4::new(ip, self.port));
-        let stream = TcpStream::connect_timeout(&addr, self.timeout)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-        Ok(stream)
     }
 
     fn request(
@@ -67,106 +32,78 @@ impl ClashClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), ClientError> {
-        let mut stream = self.connect()?;
-
-        let mut req = Vec::with_capacity(512 + body.map_or(0, |b| b.len()));
-        req.extend_from_slice(
-            format!(
-                "{} {} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nUser-Agent: ATPd-Clash/1.0\r\n",
-                method, path, self.host, self.port
-            )
-            .as_bytes(),
-        );
-        if !self.secret.is_empty() {
-            req.extend_from_slice(format!("Authorization: Bearer {}\r\n", self.secret).as_bytes());
-        }
-        if let Some(payload) = body {
-            req.extend_from_slice(
-                format!(
-                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                    payload.len()
-                )
-                .as_bytes(),
-            );
-        }
-        req.extend_from_slice(b"Connection: close\r\n\r\n");
-        if let Some(payload) = body {
-            req.extend_from_slice(payload);
-        }
-
-        stream.write_all(&req)?;
-
-        let mut raw = Vec::with_capacity(4096);
-        let mut tmp = [0u8; 4096];
-        let mut header_end: Option<usize> = None;
-
-        while raw.len() < MAX_CLASH_RESPONSE_BYTES {
-            let n = match stream.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(ClientError::Io(e)),
-            };
-            if raw.len().saturating_add(n) > MAX_CLASH_RESPONSE_BYTES {
-                return Err(ClientError::Proto(ProtoError::BufferOverflow));
-            }
-            raw.extend_from_slice(&tmp[..n]);
-            if header_end.is_none() {
-                header_end = raw.windows(4).position(|w| w == b"\r\n\r\n");
-            }
-        }
-
-        let hend = header_end.ok_or(ClientError::IncompleteResponse)?;
-        let header_str = std::str::from_utf8(&raw[..hend])
-            .map_err(|_| ClientError::Proto(ProtoError::InvalidString))?;
-
-        let mut lines = header_str.split("\r\n");
-        let status_line = lines.next().ok_or(ClientError::IncompleteResponse)?;
-        let status_code: u16 = status_line
-            .split_ascii_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or(ClientError::IncompleteResponse)?;
-
-        let mut content_length: Option<usize> = None;
-        let mut is_chunked = false;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let k_low = k.trim().to_ascii_lowercase();
-                let v_trim = v.trim();
-                if k_low == "content-length" {
-                    content_length = v_trim.parse().ok();
-                } else if k_low == "transfer-encoding"
-                    && v_trim.to_ascii_lowercase().contains("chunked")
-                {
-                    is_chunked = true;
-                }
-            }
-        }
-
-        let raw_body = &raw[hend + 4..];
-        let parsed_body = if is_chunked {
-            decode_chunked_body(raw_body)?
-        } else if let Some(cl) = content_length {
-            if cl > MAX_CLASH_RESPONSE_BYTES {
-                return Err(ClientError::Proto(ProtoError::BufferOverflow));
-            }
-            if raw_body.len() < cl {
-                return Err(ClientError::IncompleteResponse);
-            }
-            raw_body[..cl].to_vec()
+        let extra = if body.is_some() {
+            "Accept: application/json\r\nUser-Agent: ATPd-Clash/1.0\r\nContent-Type: application/json\r\n"
         } else {
-            raw_body.to_vec()
+            "Accept: application/json\r\nUser-Agent: ATPd-Clash/1.0\r\n"
         };
 
-        if !(200..300).contains(&status_code) {
-            return Err(ClientError::Io(io::Error::other(format!(
-                "HTTP {} from Clash API",
-                status_code
-            ))));
-        }
+        self.endpoint.exchange(
+            method,
+            path,
+            extra,
+            body,
+            MAX_CLASH_RESPONSE_BYTES,
+            |raw, eof| {
+                if !eof {
+                    return Ok(None);
+                }
+                let hend = raw
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .ok_or(ClientError::IncompleteResponse)?;
+                let header_str = std::str::from_utf8(&raw[..hend])
+                    .map_err(|_| ClientError::Proto(ProtoError::InvalidString))?;
 
-        Ok((status_code, parsed_body))
+                let mut lines = header_str.split("\r\n");
+                let status_line = lines.next().ok_or(ClientError::IncompleteResponse)?;
+                let status_code: u16 = status_line
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(ClientError::IncompleteResponse)?;
+
+                let mut content_length: Option<usize> = None;
+                let mut is_chunked = false;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let k_low = k.trim().to_ascii_lowercase();
+                        let v_trim = v.trim();
+                        if k_low == "content-length" {
+                            content_length = v_trim.parse().ok();
+                        } else if k_low == "transfer-encoding"
+                            && v_trim.to_ascii_lowercase().contains("chunked")
+                        {
+                            is_chunked = true;
+                        }
+                    }
+                }
+
+                let raw_body = &raw[hend + 4..];
+                let parsed_body = if is_chunked {
+                    decode_chunked_body(raw_body)?
+                } else if let Some(cl) = content_length {
+                    if cl > MAX_CLASH_RESPONSE_BYTES {
+                        return Err(ClientError::Proto(ProtoError::BufferOverflow));
+                    }
+                    if raw_body.len() < cl {
+                        return Err(ClientError::IncompleteResponse);
+                    }
+                    raw_body[..cl].to_vec()
+                } else {
+                    raw_body.to_vec()
+                };
+
+                if !(200..300).contains(&status_code) {
+                    return Err(ClientError::Io(io::Error::other(format!(
+                        "HTTP {} from Clash API",
+                        status_code
+                    ))));
+                }
+
+                Ok(Some((status_code, parsed_body)))
+            },
+        )
     }
 
     /// Probe Clash API readiness via `GET /version`.

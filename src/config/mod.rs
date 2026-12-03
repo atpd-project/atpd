@@ -38,26 +38,64 @@ pub enum ResolvedCore {
     Honk,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreSpec {
+    pub display_name: &'static str,
+    pub bin_name: &'static str,
+    pub conf_name: &'static str,
+    pub log_name: &'static str,
+    pub pid_name: &'static str,
+    pub api_label: &'static str,
+    pub summary_label: &'static str,
+    pub datapath_desc: &'static str,
+    pub summary_datapath: &'static str,
+    pub default_api_port: i32,
+}
+
+const SINGBOX_SPEC: CoreSpec = CoreSpec {
+    display_name: "sing-box",
+    bin_name: "sing-box",
+    conf_name: "config.json",
+    log_name: "sing-box.log",
+    pid_name: "sing-box.pid",
+    api_label: "Native API",
+    summary_label: "sing-box:",
+    datapath_desc: "sing-box owns the ebpf-in datapath",
+    summary_datapath: "sing-box ebpf inbound",
+    default_api_port: DEFAULT_API_PORT,
+};
+
+const HONK_SPEC: CoreSpec = CoreSpec {
+    display_name: "honk",
+    bin_name: "honk-core",
+    conf_name: "config.dae",
+    log_name: "honk.log",
+    pid_name: "honk.pid",
+    api_label: "Clash API",
+    summary_label: "honk:    ",
+    datapath_desc: "honk owns the eBPF datapath",
+    summary_datapath: "honk eBPF datapath",
+    default_api_port: DEFAULT_HONK_API_PORT,
+};
+
 impl ResolvedCore {
-    pub fn display_name(self) -> &'static str {
+    pub const fn spec(self) -> &'static CoreSpec {
         match self {
-            ResolvedCore::SingBox => "sing-box",
-            ResolvedCore::Honk => "honk",
+            ResolvedCore::SingBox => &SINGBOX_SPEC,
+            ResolvedCore::Honk => &HONK_SPEC,
         }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        self.spec().display_name
     }
 
     pub fn bin_name(self) -> &'static str {
-        match self {
-            ResolvedCore::SingBox => "sing-box",
-            ResolvedCore::Honk => "honk-core",
-        }
+        self.spec().bin_name
     }
 
     pub fn default_api_port(self) -> i32 {
-        match self {
-            ResolvedCore::SingBox => DEFAULT_API_PORT,
-            ResolvedCore::Honk => DEFAULT_HONK_API_PORT,
-        }
+        self.spec().default_api_port
     }
 }
 
@@ -373,6 +411,102 @@ fn apply_run_dir_defaults(cfg: &mut Config) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn apply_core_api_endpoint(
+    cfg: &mut Config,
+    presence: &ConfigPresence,
+    listen_addr: Option<&str>,
+    explicit_port: Option<i32>,
+    secret: Option<&str>,
+    source: &str,
+) -> Result<(), ConfigError> {
+    if let Some(raw) = listen_addr {
+        let addr = raw.trim();
+        if !addr.is_empty() {
+            let host_part = if addr.starts_with('[') {
+                let Some(end_bracket) = addr.find(']') else {
+                    return Err(ConfigError::Validation(format!(
+                        "invalid IPv6 API address in {}",
+                        source
+                    )));
+                };
+                if let Some(port_str) = addr[end_bracket + 1..].strip_prefix(':') {
+                    let port: i32 = port_str.parse().map_err(|_| {
+                        ConfigError::Validation(format!("invalid API port in {}", source))
+                    })?;
+                    if !validator::validate_port(port) {
+                        return Err(ConfigError::Validation(format!(
+                            "invalid API port in {}",
+                            source
+                        )));
+                    }
+                    if !presence.api_port {
+                        cfg.api.port = port;
+                    }
+                }
+                if !presence.api_host {
+                    return Err(ConfigError::Validation(format!(
+                        "IPv6 API address in {} requires explicit IPv4 API_HOST in atp.conf",
+                        source
+                    )));
+                }
+                ""
+            } else if let Some(colon_pos) = addr.rfind(':') {
+                let port: i32 = addr[colon_pos + 1..].parse().map_err(|_| {
+                    ConfigError::Validation(format!("invalid API port in {}", source))
+                })?;
+                if !validator::validate_port(port) {
+                    return Err(ConfigError::Validation(format!(
+                        "invalid API port in {}",
+                        source
+                    )));
+                }
+                if !presence.api_port {
+                    cfg.api.port = port;
+                }
+                &addr[..colon_pos]
+            } else {
+                addr
+            };
+
+            if !presence.api_host && !host_part.is_empty() && host_part != "0.0.0.0" {
+                if host_part.len() >= 64 {
+                    return Err(ConfigError::Validation(format!(
+                        "API host too long in {}",
+                        source
+                    )));
+                }
+                cfg.api.host = host_part.to_string();
+            }
+        }
+    }
+
+    if let Some(port) = explicit_port {
+        if !validator::validate_port(port) {
+            return Err(ConfigError::Validation(format!(
+                "invalid port in {}",
+                source
+            )));
+        }
+        if !presence.api_port {
+            cfg.api.port = port;
+        }
+    }
+
+    if let Some(sec) = secret {
+        if !sec.is_empty() && !presence.api_secret {
+            if sec.len() >= 128 {
+                return Err(ConfigError::Validation(format!(
+                    "secret too long in {}",
+                    source
+                )));
+            }
+            cfg.api.secret = sec.to_string();
+        }
+    }
+
+    Ok(())
+}
+
 fn sync_from_singbox_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
     let conf_path = Path::new(&cfg.core.data_dir).join("config.json");
     if !conf_path.exists() {
@@ -422,86 +556,21 @@ fn sync_from_singbox_json(cfg: &mut Config, presence: &ConfigPresence) -> Result
     }
 
     if let Some(svc) = api_service {
-        if let Some(listen_val) = svc.get("listen") {
-            if let Some(listen_str) = listen_val.as_str() {
-                if !listen_str.is_empty() {
-                    if let Some(colon_pos) = listen_str.rfind(':') {
-                        let port_str = &listen_str[colon_pos + 1..];
-                        let port: i32 = match port_str.parse() {
-                            Ok(p) => p,
-                            Err(_) => {
-                                return Err(ConfigError::Validation(
-                                    "invalid listen port in config.json".to_string(),
-                                ));
-                            }
-                        };
-                        if !validator::validate_port(port) {
-                            return Err(ConfigError::Validation(
-                                "invalid listen port in config.json".to_string(),
-                            ));
-                        }
-                        if !presence.api_port {
-                            cfg.api.port = port;
-                        }
-                        if colon_pos > 0 && !presence.api_host {
-                            let host_str = &listen_str[..colon_pos];
-                            if host_str.len() >= 64 {
-                                return Err(ConfigError::Validation(
-                                    "API host too long in config.json".to_string(),
-                                ));
-                            }
-                            cfg.api.host = host_str.to_string();
-                        }
-                    } else if !presence.api_host {
-                        if listen_str.len() >= 64 {
-                            return Err(ConfigError::Validation(
-                                "API host too long in config.json".to_string(),
-                            ));
-                        }
-                        cfg.api.host = listen_str.to_string();
-                    }
-                }
-            }
-        }
-
-        let port_val = svc.get("listen_port").or_else(|| svc.get("port"));
-        if let Some(pv) = port_val {
-            let p = match pv.as_i64().and_then(|v| i32::try_from(v).ok()) {
-                Some(val) => val,
-                None => {
-                    return Err(ConfigError::Validation(
-                        "invalid port type in config.json".to_string(),
-                    ));
-                }
+        let listen = svc.get("listen").and_then(|v| v.as_str());
+        let explicit_port =
+            match svc.get("listen_port").or_else(|| svc.get("port")) {
+                Some(pv) => Some(pv.as_i64().and_then(|v| i32::try_from(v).ok()).ok_or_else(
+                    || ConfigError::Validation("invalid port type in config.json".to_string()),
+                )?),
+                None => None,
             };
-            if !validator::validate_port(p) {
-                return Err(ConfigError::Validation(
-                    "invalid port in config.json".to_string(),
-                ));
-            }
-            if !presence.api_port {
-                cfg.api.port = p;
-            }
-        }
-
-        if let Some(secret_val) = svc.get("secret") {
-            let sec = match secret_val.as_str() {
-                Some(s) => s,
-                None => {
-                    return Err(ConfigError::Validation(
-                        "invalid secret type in config.json".to_string(),
-                    ));
-                }
-            };
-            if !sec.is_empty() && !presence.api_secret {
-                if sec.len() >= 128 {
-                    return Err(ConfigError::Validation(
-                        "secret too long in config.json".to_string(),
-                    ));
-                }
-                cfg.api.secret = sec.to_string();
-            }
-        }
+        let secret = match svc.get("secret") {
+            Some(sv) => Some(sv.as_str().ok_or_else(|| {
+                ConfigError::Validation("invalid secret type in config.json".to_string())
+            })?),
+            None => None,
+        };
+        apply_core_api_endpoint(cfg, presence, listen, explicit_port, secret, "config.json")?;
     }
 
     Ok(())
@@ -701,83 +770,14 @@ fn sync_from_honk_dae(cfg: &mut Config, presence: &ConfigPresence) -> Result<(),
         .map_err(|e| ConfigError::Validation(format!("{}: {}", conf_path.display(), e)))?;
 
     let (controller, secret) = extract_dae_clash_api(&content);
-
-    if let Some(ctrl) = controller {
-        let ctrl = ctrl.trim();
-        if !ctrl.is_empty() {
-            if ctrl.starts_with('[') {
-                let Some(end_bracket) = ctrl.find(']') else {
-                    return Err(ConfigError::Validation(
-                        "invalid IPv6 external_controller in config.dae".to_string(),
-                    ));
-                };
-                if let Some(port_str) = ctrl[end_bracket + 1..].strip_prefix(':') {
-                    let port: i32 = port_str.parse().map_err(|_| {
-                        ConfigError::Validation(
-                            "invalid external_controller port in config.dae".to_string(),
-                        )
-                    })?;
-                    if !validator::validate_port(port) {
-                        return Err(ConfigError::Validation(
-                            "invalid external_controller port in config.dae".to_string(),
-                        ));
-                    }
-                    if !presence.api_port {
-                        cfg.api.port = port;
-                    }
-                }
-                if !presence.api_host {
-                    return Err(ConfigError::Validation(
-                        "IPv6 external_controller in config.dae requires explicit IPv4 API_HOST in atp.conf".to_string(),
-                    ));
-                }
-            } else if let Some(colon_pos) = ctrl.rfind(':') {
-                let port_str = &ctrl[colon_pos + 1..];
-                let port: i32 = port_str.parse().map_err(|_| {
-                    ConfigError::Validation(
-                        "invalid external_controller port in config.dae".to_string(),
-                    )
-                })?;
-                if !validator::validate_port(port) {
-                    return Err(ConfigError::Validation(
-                        "invalid external_controller port in config.dae".to_string(),
-                    ));
-                }
-                if !presence.api_port {
-                    cfg.api.port = port;
-                }
-                let host_str = &ctrl[..colon_pos];
-                if !presence.api_host && !host_str.is_empty() && host_str != "0.0.0.0" {
-                    if host_str.len() >= 64 {
-                        return Err(ConfigError::Validation(
-                            "API host too long in config.dae".to_string(),
-                        ));
-                    }
-                    cfg.api.host = host_str.to_string();
-                }
-            } else if !presence.api_host && ctrl != "0.0.0.0" {
-                if ctrl.len() >= 64 {
-                    return Err(ConfigError::Validation(
-                        "API host too long in config.dae".to_string(),
-                    ));
-                }
-                cfg.api.host = ctrl.to_string();
-            }
-        }
-    }
-
-    if let Some(sec) = secret {
-        if !sec.is_empty() && !presence.api_secret {
-            if sec.len() >= 128 {
-                return Err(ConfigError::Validation(
-                    "secret too long in config.dae".to_string(),
-                ));
-            }
-            cfg.api.secret = sec;
-        }
-    }
-
-    Ok(())
+    apply_core_api_endpoint(
+        cfg,
+        presence,
+        controller.as_deref(),
+        None,
+        secret.as_deref(),
+        "config.dae",
+    )
 }
 
 impl Config {

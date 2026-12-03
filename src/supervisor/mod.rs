@@ -129,14 +129,11 @@ impl Supervisor {
         };
 
         let core = cfg.resolved_core();
+        let spec = core.spec();
         let work_dir = base_dir.to_string();
-        let (conf_name, log_name, pid_name) = match core {
-            ResolvedCore::SingBox => ("config.json", "sing-box.log", "sing-box.pid"),
-            ResolvedCore::Honk => ("config.dae", "honk.log", "honk.pid"),
-        };
-        let bin_path = format!("{}/bin/{}", base_dir, core.bin_name());
-        let conf_path = format!("{}/{}", base_dir, conf_name);
-        let log_path = format!("{}/{}", base_dir, log_name);
+        let bin_path = format!("{}/bin/{}", base_dir, spec.bin_name);
+        let conf_path = format!("{}/{}", base_dir, spec.conf_name);
+        let log_path = format!("{}/{}", base_dir, spec.log_name);
 
         let run_dir = if cfg.core.run_dir.is_empty() {
             crate::config::ATP_RUN_DIR
@@ -145,9 +142,9 @@ impl Supervisor {
         };
 
         let pid_path = if run_dir.starts_with('/') {
-            format!("{}/{}", run_dir, pid_name)
+            format!("{}/{}", run_dir, spec.pid_name)
         } else {
-            format!("{}/{}/{}", base_dir, run_dir, pid_name)
+            format!("{}/{}/{}", base_dir, run_dir, spec.pid_name)
         };
 
         let max_failures = if cfg.service.max_failures > 0 {
