@@ -136,6 +136,10 @@ pub struct ServiceConfig {
     pub health_check_interval_ms: i32,
     pub args: String,
     pub env: String,
+    pub singbox_args: String,
+    pub honk_args: String,
+    pub singbox_env: String,
+    pub honk_env: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +173,7 @@ impl ReloadChanges {
     pub const HOT: Self = Self(1 << 0);
     pub const STATIC: Self = Self(1 << 1);
     pub const REQUIRES_RESTART: Self = Self(1 << 2);
+    pub const CORE_RESTART: Self = Self(1 << 3);
 
     pub fn is_none(&self) -> bool {
         self.0 == 0
@@ -374,6 +379,10 @@ impl Default for Config {
                 health_check_interval_ms: 5000,
                 args: String::new(),
                 env: String::new(),
+                singbox_args: String::new(),
+                honk_args: String::new(),
+                singbox_env: String::new(),
+                honk_env: String::new(),
             },
             api: ApiConfig {
                 port: DEFAULT_API_PORT,
@@ -811,6 +820,26 @@ impl Config {
         }
     }
 
+    pub fn effective_service_args(&self) -> &str {
+        match self.resolved_core() {
+            ResolvedCore::SingBox if !self.service.singbox_args.is_empty() => {
+                &self.service.singbox_args
+            }
+            ResolvedCore::Honk if !self.service.honk_args.is_empty() => &self.service.honk_args,
+            _ => &self.service.args,
+        }
+    }
+
+    pub fn effective_service_env(&self) -> &str {
+        match self.resolved_core() {
+            ResolvedCore::SingBox if !self.service.singbox_env.is_empty() => {
+                &self.service.singbox_env
+            }
+            ResolvedCore::Honk if !self.service.honk_env.is_empty() => &self.service.honk_env,
+            _ => &self.service.env,
+        }
+    }
+
     fn finalize_loaded(&mut self, presence: &ConfigPresence) -> Result<(), ConfigError> {
         apply_run_dir_defaults(self)?;
         if self.core.core_type == CoreType::Auto {
@@ -918,7 +947,7 @@ pub fn classify_reload(current: &Config, candidate: &Config) -> ReloadClassifica
     if current.core.core_type != candidate.core.core_type
         || current.resolved_core() != candidate.resolved_core()
     {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("CORE_TYPE");
     }
     if current.core.data_dir != candidate.core.data_dir {
@@ -940,39 +969,39 @@ pub fn classify_reload(current: &Config, candidate: &Config) -> ReloadClassifica
     if current.core.core_user != candidate.core.core_user
         || current.core.core_group != candidate.core.core_group
     {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("CORE_USER_GROUP");
     }
-    if current.service.args != candidate.service.args {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+    if current.effective_service_args() != candidate.effective_service_args() {
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("SERVICE_ARGS");
     }
-    if current.service.env != candidate.service.env {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+    if current.effective_service_env() != candidate.effective_service_env() {
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("SERVICE_ENV");
     }
     if current.api.host != candidate.api.host {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("API_HOST");
     }
     if current.api.port != candidate.api.port {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("API_PORT");
     }
     if current.api.secret != candidate.api.secret {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("API_SECRET");
     }
     if current.interface.vpn_auto_mode != candidate.interface.vpn_auto_mode {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("VPN_AUTO_MODE");
     }
     if current.interface.vpn_target_mode != candidate.interface.vpn_target_mode {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("VPN_TARGET_MODE");
     }
     if current.interface.vpn_fallback_mode != candidate.interface.vpn_fallback_mode {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("VPN_FALLBACK_MODE");
     }
 
@@ -986,11 +1015,11 @@ pub fn classify_reload(current: &Config, candidate: &Config) -> ReloadClassifica
     }
 
     if current.service.circuit_threshold != candidate.service.circuit_threshold {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("SERVICE_CIRCUIT_THRESHOLD");
     }
     if current.service.circuit_cooldown_sec != candidate.service.circuit_cooldown_sec {
-        changes |= ReloadChanges::REQUIRES_RESTART;
+        changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("SERVICE_CIRCUIT_COOLDOWN");
     }
 

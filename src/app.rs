@@ -189,36 +189,124 @@ impl App {
         }
     }
 
-    /// Start supervisor, wait for readiness, refresh netlink state, and enter RUNNING state.
-    pub fn start(&mut self) -> Result<(), io::Error> {
-        if let Err(e) = self.supervisor.start(&mut self.reactor) {
-            crate::log_error!("Failed to start service: {}", e);
-            self.notify_startup(1);
-            let _ = self.context.runtime_state_transition(RuntimeState::Failed);
-            self.teardown();
-            return Err(io::Error::other(e.to_string()));
+    fn sync_active_vpn(&mut self) {
+        let vpn = self.context.vpn_snapshot();
+        if vpn.state == crate::context::VpnState::Ready {
+            let iface = vpn.iface_str();
+            self.api.on_vpn_change(crate::context::VpnChange {
+                state: crate::context::VpnState::Ready,
+                iface: (!iface.is_empty()).then(|| iface.to_string()),
+                teardown: false,
+            });
+        }
+    }
+
+    fn switch_core(&mut self, candidate: &Config) -> Result<(), String> {
+        let next_supervisor =
+            Supervisor::new(candidate).map_err(|e| format!("init supervisor: {}", e))?;
+        next_supervisor.validate_config().map_err(|e| {
+            format!(
+                "{} configuration validation failed: {}",
+                next_supervisor.core.display_name(),
+                e
+            )
+        })?;
+        crate::nativeapi::ApiClient::from_config(candidate)
+            .map_err(|e| format!("invalid API config: {}", e))?;
+
+        let prev_core = self.supervisor.core;
+        let next_core = next_supervisor.core;
+        crate::log_info!(
+            "Switching proxy core: {} -> {}",
+            prev_core.display_name(),
+            next_core.display_name()
+        );
+
+        let _ = self.supervisor.stop(&mut self.reactor);
+        self.api.shutdown();
+        if prev_core == ResolvedCore::SingBox && next_core != ResolvedCore::SingBox {
+            let _ = crate::netlink::leak_guard::cleanup_ipv6_leak_guard();
         }
 
-        let mut probes = match ApiProbes::new(&self.api) {
-            Ok(p) => p,
-            Err(e) => {
-                crate::log_error!("Failed to initialize API probes: {}", e);
-                self.notify_startup(1);
-                let _ = self.context.runtime_state_transition(RuntimeState::Failed);
-                self.teardown();
-                return Err(io::Error::other(e.to_string()));
+        self.supervisor = next_supervisor;
+        match ApiHandle::new(candidate, self.reactor.waker())
+            .map_err(|e| format!("init API handle: {}", e))
+            .and_then(|next_api| {
+                self.api = next_api;
+                start_and_wait_core(&mut self.reactor, &mut self.supervisor, &self.api)
+            }) {
+            Ok(()) => {
+                self.sync_active_vpn();
+                crate::log_info!(
+                    "Proxy core active: {} ({})",
+                    self.supervisor.core.display_name(),
+                    self.supervisor.core.spec().datapath_desc
+                );
+                Ok(())
             }
-        };
+            Err(err) => {
+                crate::log_error!(
+                    "Core switch to {} failed ({}); rolling back to {}",
+                    next_core.display_name(),
+                    err,
+                    prev_core.display_name()
+                );
+                let _ = self.supervisor.stop(&mut self.reactor);
+                self.api.shutdown();
+                if next_core == ResolvedCore::SingBox && prev_core != ResolvedCore::SingBox {
+                    let _ = crate::netlink::leak_guard::cleanup_ipv6_leak_guard();
+                }
 
-        if let Err(e) = self.supervisor.wait_ready(&mut self.reactor, &mut probes) {
-            crate::log_error!(
-                "{} failed to reach READY",
-                self.supervisor.core.display_name()
-            );
+                let prev_cfg = self.config.clone();
+                if let (Ok(mut rollback_sup), Ok(rollback_api)) = (
+                    Supervisor::new(&prev_cfg),
+                    ApiHandle::new(&prev_cfg, self.reactor.waker()),
+                ) {
+                    if let Err(rb_err) =
+                        start_and_wait_core(&mut self.reactor, &mut rollback_sup, &rollback_api)
+                    {
+                        let _ = rollback_sup.stop(&mut self.reactor);
+                        drop(rollback_api);
+                        crate::log_error!(
+                            "Rollback to {} failed: {}; shutting down",
+                            prev_core.display_name(),
+                            rb_err
+                        );
+                        self.shutdown_requested = true;
+                        let _ = self
+                            .context
+                            .runtime_state_transition(RuntimeState::Stopping);
+                    } else {
+                        self.supervisor = rollback_sup;
+                        self.api = rollback_api;
+                        if let Err(e) = crate::netlink::leak_guard::apply_ipv6_leak_guard_for_core(
+                            self.supervisor.core,
+                            &self.supervisor.conf_path,
+                        ) {
+                            crate::log_error!("IPv6 leak guard rollback apply failed: {}", e);
+                        }
+                        self.sync_active_vpn();
+                    }
+                } else {
+                    crate::log_error!("Rollback initialization failed; shutting down");
+                    self.shutdown_requested = true;
+                    let _ = self
+                        .context
+                        .runtime_state_transition(RuntimeState::Stopping);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Start supervisor, wait for readiness, refresh netlink state, and enter RUNNING state.
+    pub fn start(&mut self) -> Result<(), io::Error> {
+        if let Err(e) = start_and_wait_core(&mut self.reactor, &mut self.supervisor, &self.api) {
+            crate::log_error!("{}", e);
             self.notify_startup(1);
             let _ = self.context.runtime_state_transition(RuntimeState::Failed);
             self.teardown();
-            return Err(io::Error::other(e.to_string()));
+            return Err(io::Error::other(e));
         }
 
         // Reconcile an already-present VPN after core has reached READY.
@@ -423,7 +511,20 @@ impl App {
             return;
         }
 
-        self.supervisor.apply_config(&mut self.reactor, &candidate);
+        if classification.changes.contains(ReloadChanges::CORE_RESTART) {
+            if let Err(e) = self.switch_core(&candidate) {
+                crate::log_error!(
+                    "Config reload result: CORE_SWITCH_FAILED ({}); previous configuration retained",
+                    e
+                );
+                if !self.shutdown_requested {
+                    self.reload_return_to_running_or_shutdown();
+                }
+                return;
+            }
+        } else {
+            self.supervisor.apply_config(&mut self.reactor, &candidate);
+        }
         self.netlink.apply_vpn_bypass_config(&candidate);
         crate::utils::time::atp_timezone_init();
         if let Err(e) = crate::netlink::leak_guard::apply_ipv6_leak_guard_for_core(
@@ -483,6 +584,25 @@ impl App {
         }
         self.notify_startup(1);
     }
+}
+
+fn start_and_wait_core(
+    reactor: &mut Reactor,
+    supervisor: &mut Supervisor,
+    api: &ApiHandle,
+) -> Result<(), String> {
+    supervisor
+        .start(reactor)
+        .map_err(|e| format!("Failed to start {}: {}", supervisor.core.display_name(), e))?;
+    let mut probes =
+        ApiProbes::new(api).map_err(|e| format!("Failed to initialize API probes: {}", e))?;
+    supervisor.wait_ready(reactor, &mut probes).map_err(|e| {
+        format!(
+            "{} failed to reach READY: {}",
+            supervisor.core.display_name(),
+            e
+        )
+    })
 }
 
 /// Double-fork daemonization protocol matching `daemonize` in `src/main.c`.
@@ -918,13 +1038,223 @@ mod tests {
             .changes
             .contains(ReloadChanges::REQUIRES_RESTART));
 
-        // Restart-required change
+        // Core-restart change (live core switch on reload)
         candidate.api.port = base_cfg.api.port + 1;
+        let classification = crate::config::classify_reload(&base_cfg, &candidate);
+        assert!(classification.changes.contains(ReloadChanges::CORE_RESTART));
+        assert!(!classification
+            .changes
+            .contains(ReloadChanges::REQUIRES_RESTART));
+        assert!(classification.changed_fields.contains("API_PORT"));
+
+        // Daemon-restart change
+        candidate.core.data_dir = "/other/data".to_string();
         let classification = crate::config::classify_reload(&base_cfg, &candidate);
         assert!(classification
             .changes
             .contains(ReloadChanges::REQUIRES_RESTART));
-        assert!(classification.changed_fields.contains("API_PORT"));
+        assert!(classification.changed_fields.contains("DATA_DIR"));
+    }
+
+    #[test]
+    fn test_switch_core_prevalidation_keeps_running_core() {
+        let dir = tempfile_dir("test_switch_core_preval");
+        let cfg_path = dir.join("atp.conf");
+        let mut cfg = Config::default();
+        cfg.core.data_dir = dir.to_string_lossy().into_owned();
+        cfg.core.run_dir = "run".to_string();
+        cfg.core.pid_file = "run/atpd.pid".to_string();
+        cfg.core.log_file = "run/atp.log".to_string();
+        cfg.core.core_type = crate::config::CoreType::SingBox;
+
+        let pid_path = dir.join("run/atpd.pid");
+        fs::create_dir_all(pid_path.parent().unwrap()).expect("mkdir run");
+        let pid_fd = write_pid_file(&pid_path).expect("write pid");
+        let opts = CliOptions::default();
+
+        let mut app = App::new(
+            &opts,
+            cfg.clone(),
+            cfg_path.clone(),
+            pid_path.clone(),
+            pid_fd,
+            None,
+        )
+        .expect("app new");
+        app.context
+            .runtime_state_transition(RuntimeState::Running)
+            .expect("running");
+
+        // Switch to honk when honk-core and config.dae are missing -> prevalidation must fail
+        // cleanly without changing active config or supervisor core.
+        fs::write(
+            &cfg_path,
+            format!("DATA_DIR={}\nCORE_TYPE=honk\n", dir.display()),
+        )
+        .expect("write conf");
+        app.process_config_reload();
+        assert_eq!(app.config.resolved_core(), ResolvedCore::SingBox);
+        assert_eq!(app.supervisor.core, ResolvedCore::SingBox);
+        assert!(app.context.can_reload());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_mock_api_server(
+        body: &'static [u8],
+        content_type: &'static str,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock api");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                content_type,
+                body.len()
+            );
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ =
+                            stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop, handle)
+    }
+
+    #[test]
+    fn test_live_core_switch_and_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile_dir("test_live_core_switch");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::create_dir_all(dir.join("run")).expect("mkdir run");
+
+        let sb_bin = bin_dir.join("sing-box");
+        fs::write(
+            &sb_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"check\" ]; then\n  [ -f \"$FAIL_SB_CHECK\" ] && exit 1\n  exit 0\nfi\n[ -f \"$FAIL_SB_RUN\" ] && exit 1\nwhile true; do sleep 1; done\n",
+        )
+        .expect("write mock sing-box");
+        fs::set_permissions(&sb_bin, fs::Permissions::from_mode(0o755)).expect("chmod sb");
+
+        let honk_bin = bin_dir.join("honk-core");
+        fs::write(&honk_bin, "#!/bin/sh\nwhile true; do sleep 1; done\n").expect("write mock honk");
+        fs::set_permissions(&honk_bin, fs::Permissions::from_mode(0o755)).expect("chmod honk");
+
+        let (sb_port, sb_stop, sb_srv) =
+            spawn_mock_api_server(&[0x00, 0, 0, 0, 0], "application/grpc-web+proto");
+        let (honk_port, honk_stop, honk_srv) =
+            spawn_mock_api_server(br#"{"version":"honk 0.1.0"}"#, "application/json");
+
+        fs::write(
+            dir.join("config.json"),
+            format!(
+                "{{\"services\":[{{\"type\":\"api\",\"listen\":\"127.0.0.1\",\"listen_port\":{}}}]}}\n",
+                sb_port
+            ),
+        )
+        .expect("write config.json");
+        fs::write(
+            dir.join("config.dae"),
+            format!(
+                "experimental {{ clash_api {{ external_controller: '127.0.0.1:{}' }} }}\n",
+                honk_port
+            ),
+        )
+        .expect("write config.dae");
+
+        let fail_sb_run = dir.join("fail_sb_run");
+        let cfg_path = dir.join("atp.conf");
+        let write_conf = |core: &str, sb_env: &str| {
+            fs::write(
+                &cfg_path,
+                format!(
+                    "DATA_DIR={}\nRUN_DIR=run\nPID_FILE=run/atpd.pid\nLOG_FILE=run/atp.log\nCORE_TYPE={}\nSERVICE_START_TIMEOUT=2\nSERVICE_STOP_TIMEOUT=1\nSINGBOX_ENV=\"{}\"\nHONK_ENV=\"HONK_RUNTIME_DIR=run/honk_rt\"\n",
+                    dir.display(),
+                    core,
+                    sb_env
+                ),
+            )
+            .expect("write atp.conf");
+        };
+
+        write_conf("sing-box", "");
+        let cfg = crate::config::load(&cfg_path).expect("load initial sing-box");
+        let pid_path = dir.join("run/atpd.pid");
+        let pid_fd = write_pid_file(&pid_path).expect("write pid");
+        let mut app = App::new(
+            &CliOptions::default(),
+            cfg,
+            cfg_path.clone(),
+            pid_path.clone(),
+            pid_fd,
+            None,
+        )
+        .expect("app new");
+        app.start().expect("start sing-box");
+        assert_eq!(app.supervisor.core, ResolvedCore::SingBox);
+        assert!(dir.join("run/sing-box.pid").exists());
+
+        // 1. Live switch SingBox -> Honk
+        write_conf("honk", "");
+        app.process_config_reload();
+        assert_eq!(app.supervisor.core, ResolvedCore::Honk);
+        assert_eq!(app.config.api.port, honk_port as i32);
+        assert!(dir.join("run/honk.pid").exists());
+        assert!(!dir.join("run/sing-box.pid").exists());
+
+        // 2. Failed switch Honk -> SingBox (runtime exit) rolls back to Honk
+        fs::write(&fail_sb_run, "1").expect("mark fail");
+        write_conf(
+            "sing-box",
+            &format!("FAIL_SB_RUN={}", fail_sb_run.display()),
+        );
+        app.process_config_reload();
+        assert_eq!(app.supervisor.core, ResolvedCore::Honk);
+        assert_eq!(app.config.resolved_core(), ResolvedCore::Honk);
+        assert!(dir.join("run/honk.pid").exists());
+
+        // 3. Live switch Honk -> SingBox succeeds once sing-box starts cleanly
+        let _ = fs::remove_file(&fail_sb_run);
+        write_conf("sing-box", "");
+        app.process_config_reload();
+        assert_eq!(app.supervisor.core, ResolvedCore::SingBox);
+        assert_eq!(app.config.api.port, sb_port as i32);
+        assert!(dir.join("run/sing-box.pid").exists());
+        assert!(!dir.join("run/honk.pid").exists());
+
+        app.teardown();
+        sb_stop.store(true, Ordering::Relaxed);
+        honk_stop.store(true, Ordering::Relaxed);
+        let _ = sb_srv.join();
+        let _ = honk_srv.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn tempfile_dir(prefix: &str) -> PathBuf {

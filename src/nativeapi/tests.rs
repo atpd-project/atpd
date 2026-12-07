@@ -59,6 +59,10 @@ fn default_test_config(port: u16) -> Config {
             health_check_interval_ms: 1000,
             args: String::new(),
             env: String::new(),
+            singbox_args: String::new(),
+            honk_args: String::new(),
+            singbox_env: String::new(),
+            honk_env: String::new(),
         },
         api: ApiConfig {
             port: port as i32,

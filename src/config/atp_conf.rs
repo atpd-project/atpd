@@ -247,17 +247,27 @@ fn parse_key_value(spec: &ConfigKeySpec, k: &str, v: &str, cfg: &mut Config) -> 
                     cfg.core.core_user = user.to_string();
                     cfg.core.core_group = group.to_string();
                 }
-                "SERVICE_ARGS" => {
+                "SERVICE_ARGS" | "SINGBOX_ARGS" | "HONK_ARGS" => {
                     if v.len() >= 256 {
                         return Err(());
                     }
-                    cfg.service.args = v.to_string();
+                    match k {
+                        "SERVICE_ARGS" => cfg.service.args = v.to_string(),
+                        "SINGBOX_ARGS" => cfg.service.singbox_args = v.to_string(),
+                        "HONK_ARGS" => cfg.service.honk_args = v.to_string(),
+                        _ => unreachable!(),
+                    }
                 }
-                "SERVICE_ENV" => {
+                "SERVICE_ENV" | "SINGBOX_ENV" | "HONK_ENV" => {
                     if v.len() >= 256 {
                         return Err(());
                     }
-                    cfg.service.env = v.to_string();
+                    match k {
+                        "SERVICE_ENV" => cfg.service.env = v.to_string(),
+                        "SINGBOX_ENV" => cfg.service.singbox_env = v.to_string(),
+                        "HONK_ENV" => cfg.service.honk_env = v.to_string(),
+                        _ => unreachable!(),
+                    }
                 }
                 _ => return Err(()),
             }

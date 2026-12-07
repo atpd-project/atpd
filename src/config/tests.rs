@@ -255,6 +255,26 @@ fn test_reload_field_classification() {
         );
     };
 
+    let expect_core_restart = |candidate: &Config, field: &str| {
+        let res = classify_reload(&current, candidate);
+        assert!(
+            res.contains(ReloadChanges::CORE_RESTART),
+            "expected core-restart for field {}",
+            field
+        );
+        assert!(
+            !res.contains(ReloadChanges::REQUIRES_RESTART),
+            "did not expect daemon-restart for field {}",
+            field
+        );
+        assert!(
+            res.changed_fields.contains(field),
+            "core-restart field {} missing from: {}",
+            field,
+            res.changed_fields
+        );
+    };
+
     let mut candidate = current.clone();
     candidate.core.data_dir = "/different/data".to_string();
     expect_restart(&candidate, "DATA_DIR");
@@ -273,51 +293,51 @@ fn test_reload_field_classification() {
 
     candidate = current.clone();
     candidate.core.core_user = "different-user".to_string();
-    expect_restart(&candidate, "CORE_USER_GROUP");
+    expect_core_restart(&candidate, "CORE_USER_GROUP");
 
     candidate = current.clone();
     candidate.core.core_group = "different-group".to_string();
-    expect_restart(&candidate, "CORE_USER_GROUP");
+    expect_core_restart(&candidate, "CORE_USER_GROUP");
 
     candidate = current.clone();
     candidate.service.args = "-c different.json".to_string();
-    expect_restart(&candidate, "SERVICE_ARGS");
+    expect_core_restart(&candidate, "SERVICE_ARGS");
 
     candidate = current.clone();
     candidate.service.env = "KEY=value".to_string();
-    expect_restart(&candidate, "SERVICE_ENV");
+    expect_core_restart(&candidate, "SERVICE_ENV");
 
     candidate = current.clone();
     candidate.api.host = "127.0.0.2".to_string();
-    expect_restart(&candidate, "API_HOST");
+    expect_core_restart(&candidate, "API_HOST");
 
     candidate = current.clone();
     candidate.api.port += 1;
-    expect_restart(&candidate, "API_PORT");
+    expect_core_restart(&candidate, "API_PORT");
 
     candidate = current.clone();
     candidate.api.secret = "different-secret".to_string();
-    expect_restart(&candidate, "API_SECRET");
+    expect_core_restart(&candidate, "API_SECRET");
 
     candidate = current.clone();
     candidate.interface.vpn_auto_mode = !candidate.interface.vpn_auto_mode;
-    expect_restart(&candidate, "VPN_AUTO_MODE");
+    expect_core_restart(&candidate, "VPN_AUTO_MODE");
 
     candidate = current.clone();
     candidate.interface.vpn_target_mode = "Different".to_string();
-    expect_restart(&candidate, "VPN_TARGET_MODE");
+    expect_core_restart(&candidate, "VPN_TARGET_MODE");
 
     candidate = current.clone();
     candidate.interface.vpn_fallback_mode = "Different".to_string();
-    expect_restart(&candidate, "VPN_FALLBACK_MODE");
+    expect_core_restart(&candidate, "VPN_FALLBACK_MODE");
 
     candidate = current.clone();
     candidate.service.circuit_threshold += 1;
-    expect_restart(&candidate, "SERVICE_CIRCUIT_THRESHOLD");
+    expect_core_restart(&candidate, "SERVICE_CIRCUIT_THRESHOLD");
 
     candidate = current.clone();
     candidate.service.circuit_cooldown_sec += 1;
-    expect_restart(&candidate, "SERVICE_CIRCUIT_COOLDOWN");
+    expect_core_restart(&candidate, "SERVICE_CIRCUIT_COOLDOWN");
 
     // HOT changes
     candidate = current.clone();
@@ -539,8 +559,53 @@ fn test_core_type_parsing_and_reload() {
     let mut candidate = current.clone();
     candidate.core.core_type = CoreType::Honk;
     let res = classify_reload(&current, &candidate);
-    assert!(res.contains(ReloadChanges::REQUIRES_RESTART));
+    assert!(res.contains(ReloadChanges::CORE_RESTART));
+    assert!(!res.contains(ReloadChanges::REQUIRES_RESTART));
     assert!(res.changed_fields.contains("CORE_TYPE"));
+}
+
+#[test]
+fn test_per_core_args_and_env_selection() {
+    let base_conf = "\
+SERVICE_ARGS=\"-c fallback.json\"
+SERVICE_ENV=\"FALLBACK=1\"
+SINGBOX_ARGS=\"-c config.json -c ebpf-inbound.json\"
+SINGBOX_ENV=\"SB=1\"
+HONK_ARGS=\"-c custom.dae\"
+HONK_ENV=\"HONK_RUNTIME_DIR=run/honk_rt\"
+";
+    let (sb_path, _g1) = create_temp_conf(&format!("CORE_TYPE=sing-box\n{}", base_conf));
+    let sb_cfg = load(&sb_path).expect("load sing-box per-core");
+    assert_eq!(
+        sb_cfg.effective_service_args(),
+        "-c config.json -c ebpf-inbound.json"
+    );
+    assert_eq!(sb_cfg.effective_service_env(), "SB=1");
+
+    let (honk_path, _g2) = create_temp_conf(&format!("CORE_TYPE=honk\n{}", base_conf));
+    let honk_cfg = load(&honk_path).expect("load honk per-core");
+    assert_eq!(honk_cfg.effective_service_args(), "-c custom.dae");
+    assert_eq!(
+        honk_cfg.effective_service_env(),
+        "HONK_RUNTIME_DIR=run/honk_rt"
+    );
+
+    // Changing only inactive core's args/env should not trigger a core restart.
+    let mut honk_unchanged = honk_cfg.clone();
+    honk_unchanged.service.singbox_args = "-c other.json".to_string();
+    let no_restart = classify_reload(&honk_cfg, &honk_unchanged);
+    assert!(!no_restart.contains(ReloadChanges::CORE_RESTART));
+
+    // Changing active core's args/env triggers CORE_RESTART.
+    let mut sb_changed = sb_cfg.clone();
+    sb_changed.service.singbox_args = "-c config.json".to_string();
+    let restart = classify_reload(&sb_cfg, &sb_changed);
+    assert!(restart.contains(ReloadChanges::CORE_RESTART));
+
+    // Switching CORE_TYPE switches effective args/env and triggers CORE_RESTART.
+    let switch_res = classify_reload(&sb_cfg, &honk_cfg);
+    assert!(switch_res.contains(ReloadChanges::CORE_RESTART));
+    assert!(!switch_res.contains(ReloadChanges::REQUIRES_RESTART));
 }
 
 #[test]
@@ -670,13 +735,14 @@ fn test_core_auto_latched_and_reload_detects_resolved_core_change() {
     std::fs::write(dir.join("bin/honk-core"), b"").expect("touch honk-core");
     std::fs::write(dir.join("config.dae"), "global {}\n").expect("write config.dae");
 
-    // Latched config stays SingBox; candidate reload sees Honk and requires restart
+    // Latched config stays SingBox; candidate reload sees Honk and triggers CORE_RESTART
     assert_eq!(current.resolved_core(), ResolvedCore::SingBox);
     let candidate = prepare_reload(&conf_path).expect("reload candidate");
     assert_eq!(candidate.resolved_core(), ResolvedCore::Honk);
 
     let res = classify_reload(&current, &candidate);
-    assert!(res.contains(ReloadChanges::REQUIRES_RESTART));
+    assert!(res.contains(ReloadChanges::CORE_RESTART));
+    assert!(!res.contains(ReloadChanges::REQUIRES_RESTART));
     assert!(res.changed_fields.contains("CORE_TYPE"));
 }
 

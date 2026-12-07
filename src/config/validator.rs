@@ -156,9 +156,33 @@ pub const CONFIG_SCHEMA: &[ConfigKeySpec] = &[
         allow_empty: true,
     },
     ConfigKeySpec {
+        name: "SINGBOX_ARGS",
+        value_type: ConfigValueType::String,
+        canonical_name: "SINGBOX_ARGS",
+        allow_empty: true,
+    },
+    ConfigKeySpec {
+        name: "HONK_ARGS",
+        value_type: ConfigValueType::String,
+        canonical_name: "HONK_ARGS",
+        allow_empty: true,
+    },
+    ConfigKeySpec {
         name: "SERVICE_ENV",
         value_type: ConfigValueType::String,
         canonical_name: "SERVICE_ENV",
+        allow_empty: true,
+    },
+    ConfigKeySpec {
+        name: "SINGBOX_ENV",
+        value_type: ConfigValueType::String,
+        canonical_name: "SINGBOX_ENV",
+        allow_empty: true,
+    },
+    ConfigKeySpec {
+        name: "HONK_ENV",
+        value_type: ConfigValueType::String,
+        canonical_name: "HONK_ENV",
         allow_empty: true,
     },
     ConfigKeySpec {
