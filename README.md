@@ -135,8 +135,11 @@ The boot script from the C version works unchanged with the Rust binary. Copy [`
 ### `atp.conf` (optional)
 
 ```ini
-# Proxy core: auto (default), sing-box, or honk
+# Proxy core: auto (default), sing-box, or honk (switchable via atpd reload or restart)
 # CORE_TYPE="auto"
+# Optional per-core overrides (paths can be relative to DATA_DIR; fall back to SERVICE_ARGS / SERVICE_ENV)
+# SINGBOX_ARGS="-c config.json -c ebpf-inbound.json"
+# HONK_ENV="HONK_RUNTIME_DIR=run/honk_rt"
 
 # Core user and group
 CORE_USER_GROUP="root:net_admin"
