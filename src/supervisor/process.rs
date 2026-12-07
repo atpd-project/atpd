@@ -294,6 +294,22 @@ fn resolve_supplementary_groups(user: &str, gid: libc::gid_t) -> io::Result<Vec<
     Ok(groups)
 }
 
+pub(super) fn resolve_honk_runtime_dir(work_dir: &str, val: &str) -> String {
+    if val.is_empty() || Path::new(val).is_absolute() {
+        return val.to_string();
+    }
+    let base = if work_dir.is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf())
+    } else if Path::new(work_dir).is_absolute() {
+        Path::new(work_dir).to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| Path::new(".").to_path_buf())
+            .join(work_dir)
+    };
+    base.join(val).to_string_lossy().into_owned()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn service_spawn_for_core(
     core: ResolvedCore,
@@ -376,7 +392,12 @@ pub fn service_spawn_for_core(
 
     cmd.env_remove("LD_PRELOAD");
     for (k, v) in env_vars {
-        cmd.env(k, v);
+        let val = if core == ResolvedCore::Honk && k == "HONK_RUNTIME_DIR" {
+            resolve_honk_runtime_dir(work_dir, &v)
+        } else {
+            v
+        };
+        cmd.env(k, val);
     }
 
     cmd.stdin(Stdio::null());

@@ -1017,3 +1017,12 @@ fn test_honk_spawn_and_validate_process() {
     sup.stop(&mut reactor).expect("stop honk");
     assert!(!std::path::Path::new(&sup.pid_path).exists());
 }
+
+#[test]
+fn test_resolve_honk_runtime_dir_relative_and_absolute() {
+    let rel = process::resolve_honk_runtime_dir("/data/adb/atp", "run/honk_rt");
+    assert_eq!(rel, "/data/adb/atp/run/honk_rt");
+
+    let abs = process::resolve_honk_runtime_dir("/data/adb/atp", "/tmp/custom_rt");
+    assert_eq!(abs, "/tmp/custom_rt");
+}
