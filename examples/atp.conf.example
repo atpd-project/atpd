@@ -1,0 +1,82 @@
+# =============================================================================
+# ATP (Advanced Transparent Proxy) Sample Configuration
+# Location: <DATA_DIR>/atp.conf (DATA_DIR is auto-detected from atpd's path)
+#
+# To switch cores between sing-box and honk:
+#   1. Set CORE_TYPE="sing-box" or CORE_TYPE="honk" (or "auto")
+#   2. Run `atpd reload` (live switch) or `atpd restart`
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1. Proxy Core Selection & Per-Core Overrides
+# -----------------------------------------------------------------------------
+
+# Proxy core: auto (default), sing-box, or honk
+CORE_TYPE="auto"
+
+# Optional per-core CLI arguments (relative paths resolve under DATA_DIR).
+# When unset or empty, falls back to SERVICE_ARGS.
+# SINGBOX_ARGS="-c config.json -c ebpf-inbound.json"
+# HONK_ARGS=""
+
+# Optional per-core environment variables (space-separated KEY=VALUE pairs).
+# When unset or empty, falls back to SERVICE_ENV.
+# SINGBOX_ENV=""
+# HONK_ENV="HONK_RUNTIME_DIR=run/honk_rt"
+
+# Global fallback arguments / environment (used only when per-core key is unset)
+# SERVICE_ARGS=""
+# SERVICE_ENV=""
+
+# -----------------------------------------------------------------------------
+# 2. Directories, Paths & Process Identity (Relative to DATA_DIR by default)
+# -----------------------------------------------------------------------------
+
+# Working root directory containing atpd, atp.conf, bin/, and core configs.
+# Default: auto-detected from binary location (e.g. /data/adb/atp)
+# DATA_DIR=/data/adb/atp
+
+RUN_DIR=run
+PID_FILE=run/atpd.pid
+LOG_FILE=run/atp.log
+
+# Child core user:group (Android default: root:net_admin; numeric e.g. 0:3005 also valid)
+CORE_USER_GROUP="root:net_admin"
+
+LOG_TIMESTAMP=1
+UI_EMOJI_ENABLED=1
+
+# TCP Congestion Control: auto (bbr3 -> bbr + fq), bbr3, bbr, cubic, reno, or off
+TCP_CONGESTION="auto"
+
+# -----------------------------------------------------------------------------
+# 3. Core Control API (Auto-detected from config.json / config.dae when unset)
+# Leave API_HOST / API_PORT / API_SECRET commented out so switching between
+# sing-box (default 9080) and honk (default 9090) works without editing ports.
+# -----------------------------------------------------------------------------
+
+# API_HOST="127.0.0.1"
+# API_PORT=9080
+# API_SECRET=""
+
+# -----------------------------------------------------------------------------
+# 4. Supervisor & Circuit Breaker
+# -----------------------------------------------------------------------------
+
+RESTART_DELAY=2
+SERVICE_START_TIMEOUT=45
+SERVICE_STOP_TIMEOUT=10
+SERVICE_HEALTH_CHECK_INTERVAL=5000
+SERVICE_MAX_FAILURES=5
+SERVICE_CIRCUIT_THRESHOLD=5
+SERVICE_CIRCUIT_COOLDOWN=60
+
+# -----------------------------------------------------------------------------
+# 5. VPN Tunnel & Clash Mode Handover
+# -----------------------------------------------------------------------------
+
+VPN_AUTO_MODE=1
+VPN_TARGET_MODE="Google VPN"
+VPN_FALLBACK_MODE="Rule"
+VPN_BYPASS_ROUTES="100.64.0.0/10 fd7a:115c:a1e0::/48 192.168.88.0/24"
+# VPN_BYPASS_PREF=12400

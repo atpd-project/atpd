@@ -609,6 +609,17 @@ HONK_ENV=\"HONK_RUNTIME_DIR=run/honk_rt\"
 }
 
 #[test]
+fn test_example_atp_conf_loads_cleanly() {
+    let example =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/atp.conf.example");
+    let cfg = load(&example).expect("examples/atp.conf.example should parse cleanly");
+    assert_eq!(cfg.core.core_type, CoreType::Auto);
+    assert_eq!(cfg.core.run_dir, "run");
+    assert_eq!(cfg.core.pid_file, "run/atpd.pid");
+    assert_eq!(cfg.core.log_file, "run/atp.log");
+}
+
+#[test]
 fn test_core_auto_detection() {
     let (dir, _guard) = create_temp_dir();
     let (conf_path, _cg) = create_temp_conf(&format!("DATA_DIR={}\n", dir.to_string_lossy()));
