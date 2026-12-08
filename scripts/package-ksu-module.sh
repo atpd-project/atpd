@@ -77,6 +77,12 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     example_conf = repo / "examples" / "atp.conf.example"
     if example_conf.is_file():
         add_entry(zf, "payload/atp.conf.example", example_conf.read_bytes(), executable=False)
+    webroot = repo / "ksu" / "webroot"
+    if webroot.is_dir():
+        for item in sorted(webroot.rglob("*")):
+            if item.is_file():
+                rel = item.relative_to(repo / "ksu").as_posix()
+                add_entry(zf, rel, item.read_bytes(), executable=False)
 
 print(f"Built {out_zip} ({out_zip.stat().st_size} bytes)")
 PY

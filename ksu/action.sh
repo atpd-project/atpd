@@ -96,13 +96,15 @@ set_core_type() {
 update_prop_desc() {
     active_core="$1"
     [ -f "$PROP" ] || return 0
+    status_out="$("$ATPD" -c "$ATP_CONF" -n status 2>/dev/null || true)"
+    mem="$(printf '%s\n' "$status_out" | sed -n 's/.*Memory[[:space:]]\{1,\}\([0-9.]*[[:space:]]*[A-Za-z]*\).*/\1/p' | head -n 1)"
+    mode="$(printf '%s\n' "$status_out" | sed -n 's/.*Clash Mode[[:space:]]\{1,\}\(.*\)/\1/p' | head -n 1)"
+    summary="● ${active_core} (healthy)"
+    [ -n "$mem" ] && summary="${summary} | ${mem}"
+    [ -n "$mode" ] && summary="${summary} | ${mode}"
+    desc="description=${summary} — open WebUI or tap Action to switch"
     tmp="${PROP}.tmp.$$"
-    desc="description=ATP dual-core service ($ATP_DIR) [active: ${active_core}] - tap Action to switch"
-    if grep -q '^description=' "$PROP" 2>/dev/null; then
-        sed "s|^description=.*|${desc}|" "$PROP" > "$tmp" || { rm -f "$tmp"; return 0; }
-    else
-        { cat "$PROP"; printf '\n%s\n' "$desc"; } > "$tmp" || { rm -f "$tmp"; return 0; }
-    fi
+    { grep -v '^description=' "$PROP" 2>/dev/null || true; printf '%s\n' "$desc"; } > "$tmp" || { rm -f "$tmp"; return 0; }
     cat "$tmp" > "$PROP" || true
     rm -f "$tmp"
 }
