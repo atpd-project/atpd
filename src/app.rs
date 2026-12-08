@@ -6,16 +6,18 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::cli::{CliOptions, Verbosity};
 use crate::config::{Config, ReloadChanges, ResolvedCore};
-use crate::context::{AtpdContext, RuntimeState};
+use crate::context::{AtpdContext, RuntimeState, VpnState};
 use crate::ipc::{IpcRequest, IpcServer};
 use crate::logger::{self, LogLevel};
 use crate::nativeapi::{ApiHandle, ApiProbes};
 use crate::netlink::NetlinkWatcher;
 use crate::reactor::{Event, Reactor};
-use crate::supervisor::Supervisor;
+use crate::status::StatusSnapshot;
+use crate::supervisor::{ServiceState, Supervisor};
 
 pub const TOKEN_ROUTE: u64 = 1;
 pub const TOKEN_XFRM: u64 = 2;
@@ -35,6 +37,178 @@ pub struct PidIdentity {
     pub starttime: u64,
 }
 
+const DEFAULT_KSU_MODULE_PROP: &str = "/data/adb/modules/atp-core-switcher/module.prop";
+const KSU_MEM_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KsuStateKey {
+    core: ResolvedCore,
+    state: ServiceState,
+    healthy: bool,
+    clash_mode: String,
+    vpn_iface: String,
+}
+
+struct KsuPropSync {
+    path: PathBuf,
+    last_key: Option<KsuStateKey>,
+    last_desc: String,
+    last_write: Option<Instant>,
+}
+
+impl KsuPropSync {
+    fn new() -> Self {
+        let path = std::env::var_os("ATPD_KSU_MODULE_PROP")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_KSU_MODULE_PROP));
+        Self::with_path(path)
+    }
+
+    fn with_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            last_key: None,
+            last_desc: String::new(),
+            last_write: None,
+        }
+    }
+
+    fn is_present(&self) -> bool {
+        self.path.is_file()
+    }
+
+    fn sync_snapshot(&mut self, snap: &StatusSnapshot, now: Instant, force: bool) {
+        if !self.is_present() {
+            return;
+        }
+        let clash_mode = if snap.native_api.clash_mode_valid {
+            sanitize_prop_field(snap.native_api.clash_mode_str())
+        } else {
+            String::new()
+        };
+        let vpn_iface = if snap.vpn.state == VpnState::Ready {
+            sanitize_prop_field(snap.vpn.iface_str())
+        } else {
+            String::new()
+        };
+        let key = KsuStateKey {
+            core: snap.core_type,
+            state: snap.singbox_state,
+            healthy: snap.singbox_healthy,
+            clash_mode,
+            vpn_iface,
+        };
+        let state_changed = self.last_key.as_ref() != Some(&key);
+        if !force
+            && !state_changed
+            && self
+                .last_write
+                .is_some_and(|t| now.saturating_duration_since(t) < KSU_MEM_SYNC_INTERVAL)
+        {
+            return;
+        }
+        let desc = format_ksu_description(snap);
+        if desc == self.last_desc && !force {
+            self.last_key = Some(key);
+            return;
+        }
+        if write_module_prop_description(&self.path, &desc).is_ok() {
+            self.last_key = Some(key);
+            self.last_desc = desc;
+            self.last_write = Some(now);
+        }
+    }
+
+    fn sync_stopped(&mut self, core: ResolvedCore) {
+        if !self.is_present() {
+            return;
+        }
+        let desc = format!("○ STOPPED | {}", core.display_name());
+        if write_module_prop_description(&self.path, &desc).is_ok() {
+            self.last_key = None;
+            self.last_desc = desc;
+            self.last_write = Some(Instant::now());
+        }
+    }
+}
+
+fn sanitize_prop_field(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn format_ksu_description(snap: &StatusSnapshot) -> String {
+    let core = snap.core_type.display_name();
+    let health = if snap.singbox_healthy {
+        "healthy"
+    } else {
+        match snap.singbox_state {
+            ServiceState::Running => "degraded",
+            ServiceState::Starting => "starting",
+            ServiceState::Stopping => "stopping",
+            ServiceState::Stopped => "stopped",
+            ServiceState::Failed => "failed",
+        }
+    };
+    let dot = if snap.singbox_healthy { "●" } else { "◐" };
+    let mut parts = vec![format!("{} {} ({})", dot, core, health)];
+
+    if snap.singbox_rss_kb > 0 {
+        let mib = (snap.singbox_rss_kb + 512) / 1024;
+        parts.push(format!("{} MB", mib));
+    }
+
+    let mode = if snap.native_api.clash_mode_valid {
+        sanitize_prop_field(snap.native_api.clash_mode_str())
+    } else {
+        String::new()
+    };
+    let vpn_iface = if snap.vpn.state == VpnState::Ready {
+        sanitize_prop_field(snap.vpn.iface_str())
+    } else {
+        String::new()
+    };
+
+    match (mode.is_empty(), vpn_iface.is_empty()) {
+        (false, false) => parts.push(format!("{} ({})", mode, vpn_iface)),
+        (false, true) => parts.push(mode),
+        (true, false) => parts.push(format!("VPN ({})", vpn_iface)),
+        (true, true) => {}
+    }
+
+    parts.join(" | ")
+}
+
+fn write_module_prop_description(path: &Path, desc: &str) -> io::Result<()> {
+    let existing = fs::read_to_string(path)?;
+    let mut out = String::with_capacity(existing.len() + desc.len() + 16);
+    let mut replaced = false;
+    for line in existing.lines() {
+        if line.starts_with("description=") {
+            out.push_str("description=");
+            out.push_str(desc);
+            out.push('\n');
+            replaced = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !replaced {
+        out.push_str("description=");
+        out.push_str(desc);
+        out.push('\n');
+    }
+    let tmp = path.with_extension("prop.tmp");
+    fs::write(&tmp, out)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 pub struct App {
     pub config: Config,
     pub config_path: PathBuf,
@@ -48,6 +222,7 @@ pub struct App {
     pub pid_fd: Option<OwnedFd>,
     pub startup_notify_fd: Option<OwnedFd>,
     pub shutdown_requested: bool,
+    ksu_prop: KsuPropSync,
 }
 
 impl App {
@@ -158,6 +333,7 @@ impl App {
             pid_fd: Some(pid_fd),
             startup_notify_fd,
             shutdown_requested: false,
+            ksu_prop: KsuPropSync::new(),
         })
     }
 
@@ -339,8 +515,22 @@ impl App {
             self.supervisor.core.spec().datapath_desc
         );
         crate::log_info!("ATPD control-plane Reactor running, entering event loop");
+        self.sync_ksu_prop(true);
         self.notify_startup(0);
         Ok(())
+    }
+
+    fn sync_ksu_prop(&mut self, force: bool) {
+        if !self.ksu_prop.is_present() {
+            return;
+        }
+        let snap = crate::status::collect(
+            &self.config,
+            &self.supervisor.snapshot(),
+            &self.api.snapshot(),
+            &self.context.vpn_snapshot(),
+        );
+        self.ksu_prop.sync_snapshot(&snap, Instant::now(), force);
     }
 
     /// Main Reactor event loop matching `run_event_loop` in `src/main.c`.
@@ -458,6 +648,9 @@ impl App {
                         self.api.on_wakeup();
                     }
                 }
+            }
+            if !self.shutdown_requested {
+                self.sync_ksu_prop(false);
             }
         }
 
@@ -577,6 +770,7 @@ impl App {
         self.netlink.close(&mut self.reactor);
 
         let _ = self.context.runtime_state_transition(RuntimeState::Stopped);
+        self.ksu_prop.sync_stopped(self.supervisor.core);
 
         if let Some(fd) = self.pid_fd.take() {
             drop(fd);
@@ -1254,6 +1448,93 @@ mod tests {
         honk_stop.store(true, Ordering::Relaxed);
         let _ = sb_srv.join();
         let _ = honk_srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_ksu_description() {
+        let mut snap = StatusSnapshot {
+            core_type: ResolvedCore::Honk,
+            singbox_state: ServiceState::Running,
+            singbox_healthy: true,
+            singbox_rss_kb: 41_600,
+            ..Default::default()
+        };
+        snap.native_api.clash_mode_valid = true;
+        snap.native_api.clash_mode[..10].copy_from_slice(b"Google VPN");
+        snap.vpn.state = VpnState::Ready;
+        snap.vpn.iface[..7].copy_from_slice(b"ipsec41");
+        assert_eq!(
+            format_ksu_description(&snap),
+            "● honk (healthy) | 41 MB | Google VPN (ipsec41)"
+        );
+
+        snap.core_type = ResolvedCore::SingBox;
+        snap.singbox_healthy = false;
+        snap.vpn.state = VpnState::Idle;
+        snap.native_api.clash_mode = [0; 64];
+        snap.native_api.clash_mode[..4].copy_from_slice(b"Rule");
+        assert_eq!(
+            format_ksu_description(&snap),
+            "◐ sing-box (degraded) | 41 MB | Rule"
+        );
+    }
+
+    #[test]
+    fn test_ksu_prop_sync_updates_and_throttles() {
+        let dir = tempfile_dir("atpd_ksu_prop");
+        let prop = dir.join("module.prop");
+        fs::write(
+            &prop,
+            "id=atp-core-switcher\nname=ATP Proxy\ndescription=initial\n",
+        )
+        .unwrap();
+
+        let mut sync = KsuPropSync::with_path(prop.clone());
+        let mut snap = StatusSnapshot {
+            core_type: ResolvedCore::Honk,
+            singbox_state: ServiceState::Running,
+            singbox_healthy: true,
+            singbox_rss_kb: 40_960,
+            ..Default::default()
+        };
+
+        let t0 = Instant::now();
+        sync.sync_snapshot(&snap, t0, true);
+        let body = fs::read_to_string(&prop).unwrap();
+        assert!(body.contains("id=atp-core-switcher\n"));
+        assert!(body.contains("description=● honk (healthy) | 40 MB\n"));
+
+        // Memory-only change within throttle window should not rewrite immediately.
+        snap.singbox_rss_kb = 45_056;
+        sync.sync_snapshot(&snap, t0 + Duration::from_secs(10), false);
+        assert!(fs::read_to_string(&prop)
+            .unwrap()
+            .contains("description=● honk (healthy) | 40 MB\n"));
+
+        // Memory-only change after throttle interval updates description.
+        sync.sync_snapshot(&snap, t0 + KSU_MEM_SYNC_INTERVAL, false);
+        assert!(fs::read_to_string(&prop)
+            .unwrap()
+            .contains("description=● honk (healthy) | 44 MB\n"));
+
+        // Core switch writes immediately even inside throttle window.
+        snap.core_type = ResolvedCore::SingBox;
+        sync.sync_snapshot(
+            &snap,
+            t0 + KSU_MEM_SYNC_INTERVAL + Duration::from_secs(2),
+            false,
+        );
+        assert!(fs::read_to_string(&prop)
+            .unwrap()
+            .contains("description=● sing-box (healthy) | 44 MB\n"));
+
+        // Stopped writes clean stopped marker.
+        sync.sync_stopped(ResolvedCore::SingBox);
+        assert!(fs::read_to_string(&prop)
+            .unwrap()
+            .contains("description=○ STOPPED | sing-box\n"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
