@@ -5,8 +5,9 @@ ATP_DIR="${ATP_DIR:-/data/adb/atp}"
 mkdir -p "$ATP_DIR/bin" "$ATP_DIR/run"
 
 if [ -f "$MODPATH/payload/atpd" ]; then
-    cp -f "$MODPATH/payload/atpd" "$ATP_DIR/atpd"
-    chmod 0755 "$ATP_DIR/atpd"
+    cp -f "$MODPATH/payload/atpd" "$ATP_DIR/atpd.new"
+    chmod 0755 "$ATP_DIR/atpd.new"
+    mv -f "$ATP_DIR/atpd.new" "$ATP_DIR/atpd"
     ui_print "- Installed $ATP_DIR/atpd"
 fi
 

@@ -109,10 +109,16 @@ update_prop_desc() {
 
 wait_for_active_core() {
     target="$1"
+    if [ "$target" = "sing-box" ]; then
+        expected_api="Native API"
+    else
+        expected_api="Clash API"
+    fi
     i=0
-    while [ "$i" -lt 20 ]; do
+    while [ "$i" -lt 25 ]; do
         status_out="$("$ATPD" -c "$ATP_CONF" -n status 2>/dev/null || true)"
-        if printf '%s\n' "$status_out" | grep -q "${target}:[[:space:]]*RUNNING / healthy"; then
+        if printf '%s\n' "$status_out" | grep -q "RUNNING / healthy" && \
+           printf '%s\n' "$status_out" | grep -q "$expected_api"; then
             return 0
         fi
         sleep 1
