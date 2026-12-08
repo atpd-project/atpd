@@ -134,7 +134,8 @@ jobs:
           install -m 755 build-bionic/atpd pkg-android/atpd
           cp README.md pkg-android/
           tar -czvf "dist/atpd-${TAG#v}-android-arm64.tar.gz" -C pkg-android .
-          (cd dist && sha256sum atpd-*.tar.gz > sha256sums.txt && cat sha256sums.txt)
+          sh scripts/package-ksu-module.sh build-bionic/atpd "${TAG#v}" "dist/atpd-${TAG#v}-ksu-arm64.zip"
+          (cd dist && sha256sum atpd-*.tar.gz atpd-*.zip > sha256sums.txt && cat sha256sums.txt)
 
       - name: Create GitHub Release
         env:
@@ -150,6 +151,7 @@ jobs:
             --title "${TAG#v}" \
             --generate-notes \
             dist/atpd-*.tar.gz \
+            dist/atpd-*.zip \
             dist/sha256sums.txt
 
       - name: Update Dashboard Issue & Telegram Broadcast

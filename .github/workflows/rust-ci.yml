@@ -60,6 +60,7 @@ jobs:
       - name: Validate Shell Script Syntax
         run: |
           sh -n scripts/*.sh
+          sh -n ksu/*.sh
           bash -n .github/scripts/*.sh
 
       - name: Verify Architecture Invariants
@@ -286,6 +287,19 @@ jobs:
         with:
           name: atpd-bionic-arm64
           path: dist/
+          retention-days: 7
+
+      - name: Package KernelSU Module
+        run: |
+          VER=$(git describe --tags --always 2>/dev/null || sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          sh scripts/package-ksu-module.sh target/aarch64-linux-android/release/atpd "$VER" dist-ksu/atpd-ksu-module-arm64.zip
+          (cd dist-ksu && sha256sum atpd-ksu-module-arm64.zip > sha256sums.txt && cat sha256sums.txt)
+
+      - name: Upload KernelSU Module
+        uses: actions/upload-artifact@v7
+        with:
+          name: atpd-ksu-module-arm64
+          path: dist-ksu/
           retention-days: 7
 
   # Parity gate: atpd's root-level harnesses against the Rust binary.
