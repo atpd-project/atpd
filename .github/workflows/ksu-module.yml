@@ -104,11 +104,16 @@ jobs:
             target/aarch64-linux-android/release/atpd \
             "$VER" \
             "dist-ksu/atpd-${VER}-ksu-arm64.zip"
-          (cd dist-ksu && sha256sum atpd-*.zip > sha256sums.txt && cat sha256sums.txt)
+          rm -rf dist-ksu-artifact
+          mkdir -p dist-ksu-artifact
+          # upload-artifact wraps path in a .zip; uploading unpacked module root makes
+          # the downloaded artifact ZIP directly flashable in KernelSU Manager.
+          unzip -q "dist-ksu/atpd-${VER}-ksu-arm64.zip" -d dist-ksu-artifact
+          ls -la dist-ksu-artifact
 
       - name: Upload KernelSU Module Artifact
         uses: actions/upload-artifact@v7
         with:
           name: atpd-ksu-module-arm64
-          path: dist-ksu/
+          path: dist-ksu-artifact/
           retention-days: 30

@@ -53,6 +53,21 @@ def add_entry(zf: zipfile.ZipFile, arcname: str, data: bytes, executable: bool) 
 
 out_zip.parent.mkdir(parents=True, exist_ok=True)
 with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    update_binary = (
+        "#!/sbin/sh\n"
+        "umask 022\n"
+        "ui_print() { echo \"$1\"; }\n"
+        "require_new_magisk() { ui_print \"Please install via KernelSU / Magisk Manager\"; exit 1; }\n"
+        "OUTFD=$2\nZIPFILE=$3\n"
+        "mount /data 2>/dev/null\n"
+        "[ -f /data/adb/magisk/util_functions.sh ] || require_new_magisk\n"
+        ". /data/adb/magisk/util_functions.sh\n"
+        "[ $MAGISK_VER_CODE -lt 20400 ] && require_new_magisk\n"
+        "install_module\n"
+        "exit 0\n"
+    ).encode("utf-8")
+    add_entry(zf, "META-INF/com/google/android/update-binary", update_binary, executable=True)
+    add_entry(zf, "META-INF/com/google/android/updater-script", b"#MAGISK\n", executable=False)
     add_entry(zf, "module.prop", module_prop, executable=False)
     add_entry(zf, "customize.sh", (repo / "ksu" / "customize.sh").read_bytes(), executable=True)
     add_entry(zf, "service.sh", (repo / "ksu" / "service.sh").read_bytes(), executable=True)
