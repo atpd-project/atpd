@@ -19,11 +19,11 @@ update_prop_from_status() {
     mem="$(printf '%s\n' "$status_out" | sed -n 's/.*Memory[[:space:]]\{1,\}\([0-9.]*[[:space:]]*[A-Za-z]*\).*/\1/p' | head -n 1)"
     mode="$(printf '%s\n' "$status_out" | sed -n 's/.*Clash Mode[[:space:]]\{1,\}\(.*\)/\1/p' | head -n 1)"
     if printf '%s\n' "$status_out" | grep -q "RUNNING / healthy"; then
-        summary="● ${core} (healthy)"
+        summary="🟢 ${core} (healthy)"
         [ -n "$mem" ] && summary="${summary} | ${mem}"
-        [ -n "$mode" ] && summary="${summary} | ${mode}"
+        [ -n "$mode" ] && [ "$mode" != "N/A" ] && summary="${summary} | ${mode}"
     else
-        summary="○ ${core} (not healthy)"
+        summary="🟡 ${core} (not healthy)"
     fi
     desc="description=${summary} — open WebUI or tap Action to switch"
     tmp="${PROP}.tmp.$$"

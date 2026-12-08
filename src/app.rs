@@ -124,7 +124,7 @@ impl KsuPropSync {
         if !self.is_present() {
             return;
         }
-        let desc = format!("○ STOPPED | {}", core.display_name());
+        let desc = format!("🔴 STOPPED | {}", core.display_name());
         if write_module_prop_description(&self.path, &desc).is_ok() {
             self.last_key = None;
             self.last_desc = desc;
@@ -154,7 +154,13 @@ fn format_ksu_description(snap: &StatusSnapshot) -> String {
             ServiceState::Failed => "failed",
         }
     };
-    let dot = if snap.singbox_healthy { "●" } else { "◐" };
+    let dot = if snap.singbox_healthy {
+        "🟢"
+    } else if snap.singbox_state == ServiceState::Stopped {
+        "🔴"
+    } else {
+        "🟡"
+    };
     let mut parts = vec![format!("{} {} ({})", dot, core, health)];
 
     if snap.singbox_rss_kb > 0 {
@@ -1466,7 +1472,7 @@ mod tests {
         snap.vpn.iface[..7].copy_from_slice(b"ipsec41");
         assert_eq!(
             format_ksu_description(&snap),
-            "● honk (healthy) | 41 MB | Google VPN (ipsec41)"
+            "🟢 honk (healthy) | 41 MB | Google VPN (ipsec41)"
         );
 
         snap.core_type = ResolvedCore::SingBox;
@@ -1476,7 +1482,7 @@ mod tests {
         snap.native_api.clash_mode[..4].copy_from_slice(b"Rule");
         assert_eq!(
             format_ksu_description(&snap),
-            "◐ sing-box (degraded) | 41 MB | Rule"
+            "🟡 sing-box (degraded) | 41 MB | Rule"
         );
     }
 
@@ -1503,20 +1509,20 @@ mod tests {
         sync.sync_snapshot(&snap, t0, true);
         let body = fs::read_to_string(&prop).unwrap();
         assert!(body.contains("id=atp-core-switcher\n"));
-        assert!(body.contains("description=● honk (healthy) | 40 MB\n"));
+        assert!(body.contains("description=🟢 honk (healthy) | 40 MB\n"));
 
         // Memory-only change within throttle window should not rewrite immediately.
         snap.singbox_rss_kb = 45_056;
         sync.sync_snapshot(&snap, t0 + Duration::from_secs(10), false);
         assert!(fs::read_to_string(&prop)
             .unwrap()
-            .contains("description=● honk (healthy) | 40 MB\n"));
+            .contains("description=🟢 honk (healthy) | 40 MB\n"));
 
         // Memory-only change after throttle interval updates description.
         sync.sync_snapshot(&snap, t0 + KSU_MEM_SYNC_INTERVAL, false);
         assert!(fs::read_to_string(&prop)
             .unwrap()
-            .contains("description=● honk (healthy) | 44 MB\n"));
+            .contains("description=🟢 honk (healthy) | 44 MB\n"));
 
         // Core switch writes immediately even inside throttle window.
         snap.core_type = ResolvedCore::SingBox;
@@ -1527,13 +1533,13 @@ mod tests {
         );
         assert!(fs::read_to_string(&prop)
             .unwrap()
-            .contains("description=● sing-box (healthy) | 44 MB\n"));
+            .contains("description=🟢 sing-box (healthy) | 44 MB\n"));
 
         // Stopped writes clean stopped marker.
         sync.sync_stopped(ResolvedCore::SingBox);
         assert!(fs::read_to_string(&prop)
             .unwrap()
-            .contains("description=○ STOPPED | sing-box\n"));
+            .contains("description=🔴 STOPPED | sing-box\n"));
 
         let _ = fs::remove_dir_all(&dir);
     }
