@@ -449,11 +449,18 @@ pub fn service_spawn_for_core(
                 }
             }
 
-            // Ensure the managed core receives SIGTERM if atpd is ever SIGKILLed (e.g. OOM or KSU unload).
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::getppid() != parent_pid {
+            // Best-effort: ask the kernel to deliver SIGTERM if atpd is ever SIGKILLed.
+            // Pass all 5 c_ulong arguments explicitly for aarch64 Bionic variadic prctl ABI safety,
+            // and never fail core startup if the kernel/SELinux rejects prctl.
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGTERM as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) == 0
+                && libc::getppid() != parent_pid
+            {
                 libc::_exit(1);
             }
 
