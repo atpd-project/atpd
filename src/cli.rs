@@ -41,6 +41,7 @@ pub struct CliOptions {
     pub run_mode: RunMode,
     pub verbosity: Verbosity,
     pub no_color: bool,
+    pub json: bool,
 }
 
 impl Default for CliOptions {
@@ -52,6 +53,7 @@ impl Default for CliOptions {
             run_mode: RunMode::Default,
             verbosity: Verbosity::Default,
             no_color: false,
+            json: false,
         }
     }
 }
@@ -102,6 +104,7 @@ const OPTION_QUIET: u32 = 1 << 5;
 const OPTION_NO_COLOR: u32 = 1 << 6;
 const OPTION_HELP: u32 = 1 << 7;
 const OPTION_VERSION: u32 = 1 << 8;
+const OPTION_JSON: u32 = 1 << 9;
 
 const PATH_MAX: usize = 4096;
 
@@ -208,6 +211,10 @@ pub fn parse_arguments(args: &[String]) -> Result<CliOptions, CliError> {
                 "--no-color" => {
                     opts.no_color = true;
                     seen |= OPTION_NO_COLOR;
+                }
+                "--json" => {
+                    opts.json = true;
+                    seen |= OPTION_JSON;
                 }
                 "--help" => {
                     explicit_command = Some(Command::Help);
@@ -352,6 +359,9 @@ pub fn parse_arguments(args: &[String]) -> Result<CliOptions, CliError> {
     if opts.command == Command::Check && (seen & OPTION_PID) != 0 {
         return Err(CliError::new("--pid is not valid with check"));
     }
+    if (seen & OPTION_JSON) != 0 && opts.command != Command::Status {
+        return Err(CliError::new("--json is only valid with status"));
+    }
     if (seen & (OPTION_HELP | OPTION_VERSION)) != 0 {
         let expected = if (seen & OPTION_HELP) != 0 {
             Command::Help
@@ -380,7 +390,7 @@ pub fn print_usage(progname: &str) -> String {
         });
 
     format!(
-        "atpd {}\n\nUsage: {} [options] command\n\nOptions:\n  -c, --config FILE     Specify configuration file\n  -p, --pid FILE        Specify PID file path\n  -d, --daemon          Run as daemon (default for start)\n  -f, --foreground      Run in foreground (do not daemonize)\n  -V, --verbose         Verbose output (debug level)\n  -q, --quiet           Quiet output (errors only)\n  -n, --no-color        Disable colored output\n  -h, --help            Show this help\n  -v, --version         Print version and exit\n\nCommands:\n  start                 Start daemon\n  stop                  Stop daemon\n  restart               Restart daemon\n  status                Show daemon, VPN tunnel, and traffic status\n  reload                Reload configuration without restart\n  check                 Validate configuration and exit\n  help                  Show this help message\n\nExamples:\n  {} status\n",
+        "atpd {}\n\nUsage: {} [options] command\n\nOptions:\n  -c, --config FILE     Specify configuration file\n  -p, --pid FILE        Specify PID file path\n  -d, --daemon          Run as daemon (default for start)\n  -f, --foreground      Run in foreground (do not daemonize)\n  -V, --verbose         Verbose output (debug level)\n  -q, --quiet           Quiet output (errors only)\n  -n, --no-color        Disable colored output\n  --json                Output status as JSON (with status command)\n  -h, --help            Show this help\n  -v, --version         Print version and exit\n\nCommands:\n  start                 Start daemon\n  stop                  Stop daemon\n  restart               Restart daemon\n  status                Show daemon, VPN tunnel, and traffic status\n  reload                Reload configuration without restart\n  check                 Validate configuration and exit\n  help                  Show this help message\n\nExamples:\n  {} status\n",
         crate::version::get_full_version(),
         base,
         base
@@ -476,5 +486,36 @@ mod tests {
         let ver = vec!["-v".to_string()];
         let opts = parse_arguments(&ver).unwrap();
         assert_eq!(opts.command, Command::Version);
+    }
+
+    #[test]
+    fn test_cli_status_json_flag() {
+        let status_json = vec![
+            "atpd".to_string(),
+            "status".to_string(),
+            "--json".to_string(),
+        ];
+        let opts = parse_arguments(&status_json).expect("status --json should succeed");
+        assert_eq!(opts.command, Command::Status);
+        assert!(opts.json);
+
+        let before_cmd = vec![
+            "atpd".to_string(),
+            "--json".to_string(),
+            "status".to_string(),
+        ];
+        let opts = parse_arguments(&before_cmd).expect("--json status should succeed");
+        assert_eq!(opts.command, Command::Status);
+        assert!(opts.json);
+
+        let invalid_start = vec![
+            "atpd".to_string(),
+            "start".to_string(),
+            "--json".to_string(),
+        ];
+        assert!(parse_arguments(&invalid_start).is_err());
+
+        let invalid_version = vec!["atpd".to_string(), "--json".to_string(), "-v".to_string()];
+        assert!(parse_arguments(&invalid_version).is_err());
     }
 }

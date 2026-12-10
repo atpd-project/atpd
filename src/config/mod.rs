@@ -953,7 +953,6 @@ impl Config {
     }
 
     /// Active control API dialect for `honk` (`Native` `/api/v1/*` or `Clash` REST).
-    #[allow(dead_code)]
     pub fn honk_api_kind(&self) -> HonkApiKind {
         self.core.honk_api_kind
     }

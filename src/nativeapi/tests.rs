@@ -4,6 +4,7 @@
 
 use super::clash::ClashClient;
 use super::client::{Client, ClientError};
+use super::honk_native::HonkNativeClient;
 use super::proto::{self, ProtoError};
 use super::status::SingboxClashModeStatus;
 use super::{is_clash_mode_supported, match_clash_mode, ApiHandle, ApiProbes};
@@ -1154,6 +1155,7 @@ fn test_honk_vpn_unsupported_mode_does_not_retry_forever() {
 
     let mut cfg = default_test_config(srv.port);
     cfg.core.core_type = CoreType::Honk;
+    cfg.core.honk_api_kind = crate::config::HonkApiKind::Clash;
     cfg.interface.vpn_auto_mode = true;
     cfg.interface.vpn_target_mode = "Google VPN".to_string();
 
@@ -1210,4 +1212,177 @@ fn test_honk_vpn_unsupported_mode_does_not_retry_forever() {
         total_configs
     );
     assert_eq!(patch_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_honk_native_version_and_health() {
+    let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let auth_ref = Arc::clone(&seen_auth);
+
+    let srv = RawHttpServer::new(Arc::new(move |method, path, headers, _body| {
+        auth_ref
+            .lock()
+            .unwrap()
+            .push(headers.get("authorization").cloned());
+        match (method, path) {
+            ("GET", "/api/v1/version") => http_json_resp("200 OK", r#"{"version":"honk 0.x"}"#),
+            _ => http_json_resp(
+                "404 Not Found",
+                r#"{"error":{"code":"resource_not_found"}}"#,
+            ),
+        }
+    }));
+
+    let client = HonkNativeClient::new("127.0.0.1", srv.port, "secret", Duration::from_secs(1))
+        .expect("create honk native client");
+
+    client.health_check().expect("health_check should succeed");
+    assert_eq!(client.get_version().expect("version"), "honk 0.x");
+
+    let auths = seen_auth.lock().unwrap();
+    assert_eq!(auths.len(), 2);
+    assert!(auths.iter().all(|a| a.as_deref() == Some("Bearer secret")));
+
+    // Also verify real honk native API schema (`engine.name` + `engine.version`).
+    let srv_real = RawHttpServer::new(Arc::new(|method, path, _headers, _body| {
+        match (method, path) {
+            ("GET", "/api/v1/version") => http_json_resp(
+                "200 OK",
+                r#"{"api":{"name":"daeuniverse/native","major":1,"status":"draft"},"engine":{"name":"honk","version":"0.2.0"}}"#,
+            ),
+            _ => http_json_resp("404 Not Found", "{}"),
+        }
+    }));
+    let real_client = HonkNativeClient::new("127.0.0.1", srv_real.port, "", Duration::from_secs(1))
+        .expect("create real honk native client");
+    assert_eq!(
+        real_client.get_version().expect("real version"),
+        "honk 0.2.0"
+    );
+}
+
+#[test]
+fn test_honk_native_runtime_and_memory() {
+    let srv = RawHttpServer::new(Arc::new(|method, path, _headers, _body| {
+        match (method, path) {
+            ("GET", "/api/v1/runtime") => http_json_resp(
+                "200 OK",
+                r#"{
+                    "observed_at": "2026-12-10T00:00:00Z",
+                    "instance_id": "inst-1",
+                    "lifecycle": {"state": "running", "uptime_seconds": "42"},
+                    "traffic": {
+                        "scope": "visible",
+                        "observed_by": "userspace",
+                        "connections": {"tcp": 9, "udp": 3, "total": 12},
+                        "bytes": {"upload": "10240", "download": "20480"},
+                        "rates": {
+                            "window_seconds": 1.0,
+                            "upload_bytes_per_second": "512",
+                            "download_bytes_per_second": "1024"
+                        }
+                    }
+                }"#,
+            ),
+            ("GET", "/api/v1/runtime/memory") => http_json_resp(
+                "200 OK",
+                r#"{
+                    "observed_at": "2026-12-10T00:00:00Z",
+                    "process": {"rss_bytes": "33554432"},
+                    "cgroup": null,
+                    "kernel": null
+                }"#,
+            ),
+            _ => http_json_resp("404 Not Found", "{}"),
+        }
+    }));
+
+    let client = HonkNativeClient::new("127.0.0.1", srv.port, "", Duration::from_secs(1))
+        .expect("create honk native client");
+
+    let status = client.get_status().expect("get_status should succeed");
+    assert!(status.traffic_available);
+    assert_eq!(status.goroutines, -1);
+    assert_eq!(status.memory, 33_554_432);
+    assert_eq!(status.connections_out, 12);
+    assert_eq!(status.uplink_total, 10_240);
+    assert_eq!(status.downlink_total, 20_480);
+    assert_eq!(status.uplink, 512);
+    assert_eq!(status.downlink, 1024);
+}
+
+#[test]
+fn test_honk_native_mode_get_and_put() {
+    let seen_put = Arc::new(Mutex::new(Vec::<(Option<String>, String)>::new()));
+    let put_ref = Arc::clone(&seen_put);
+
+    let srv = RawHttpServer::new(Arc::new(move |method, path, headers, body| {
+        match (method, path) {
+            ("GET", "/api/v1/x-honk/runtime/mode") => http_json_resp(
+                "200 OK",
+                r#"{"mode":"Rule","mode_list":["Rule","Global","Direct","Google VPN"]}"#,
+            ),
+            ("PUT", "/api/v1/x-honk/runtime/mode") => {
+                put_ref.lock().unwrap().push((
+                    headers.get("content-type").cloned(),
+                    String::from_utf8_lossy(body).to_string(),
+                ));
+                http_json_resp(
+                    "200 OK",
+                    r#"{"mode":"Google VPN","mode_list":["Rule","Global","Direct","Google VPN"]}"#,
+                )
+            }
+            _ => http_json_resp("404 Not Found", "{}"),
+        }
+    }));
+
+    let client = HonkNativeClient::new("127.0.0.1", srv.port, "", Duration::from_secs(1))
+        .expect("create honk native client");
+
+    let mode_status = client
+        .get_clash_mode_status()
+        .expect("get_clash_mode_status should succeed");
+    assert_eq!(mode_status.current_mode, "Rule");
+    assert_eq!(
+        mode_status.modes,
+        vec!["Rule", "Global", "Direct", "Google VPN"]
+    );
+
+    client
+        .set_clash_mode("Google VPN")
+        .expect("set_clash_mode should succeed");
+
+    let puts = seen_put.lock().unwrap();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].0.as_deref(), Some("application/json"));
+    assert_eq!(puts[0].1, r#"{"mode":"Google VPN"}"#);
+}
+
+#[test]
+fn test_honk_native_401_does_not_leak_secret() {
+    let secret = "super-secret-bearer-token-xyz";
+    let srv = RawHttpServer::new(Arc::new(|_method, _path, _headers, _body| {
+        http_json_resp(
+            "401 Unauthorized",
+            r#"{"error":{"code":"authentication_required","message":"Authentication required"}}"#,
+        )
+    }));
+
+    let client = HonkNativeClient::new("127.0.0.1", srv.port, secret, Duration::from_secs(1))
+        .expect("create honk native client");
+
+    let err = client
+        .get_version()
+        .expect_err("401 response must return Err");
+    let display = err.to_string();
+    assert!(
+        !display.contains(secret),
+        "error Display must not leak secret: {}",
+        display
+    );
+    assert!(
+        display.contains("401"),
+        "error Display should mention HTTP 401: {}",
+        display
+    );
 }

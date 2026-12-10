@@ -236,6 +236,11 @@ impl IpcServer {
             let snap = status();
             let text = crate::ui::dashboard::status_summary_to_string(&snap);
             Self::queue_response(client, text.as_bytes());
+        } else if trimmed == "status-json" {
+            let snap = status();
+            let mut text = crate::ui::dashboard::status_json_to_string(&snap);
+            text.push('\n');
+            Self::queue_response(client, text.as_bytes());
         } else if trimmed == "stop" {
             Self::queue_response(client, b"Stopping ATPd...\n");
             client.stop_after_write = true;
@@ -255,7 +260,7 @@ impl IpcServer {
             );
             Self::queue_response(client, resp.as_bytes());
         } else if trimmed == "help" || trimmed == "?" {
-            let help = "Available commands:\n  status          - Show runtime status\n  status-summary  - Show concise runtime status\n  stop            - Shutdown ATPd\n  ping      - Check if ATPd is alive\n  version   - Show version information\n  stats     - Show statistics\n  help      - Show this help\n";
+            let help = "Available commands:\n  status          - Show runtime status\n  status-summary  - Show concise runtime status\n  status-json     - Show runtime status as JSON\n  stop            - Shutdown ATPd\n  ping      - Check if ATPd is alive\n  version   - Show version information\n  stats     - Show statistics\n  help      - Show this help\n";
             Self::queue_response(client, help.as_bytes());
         } else {
             Self::queue_response(

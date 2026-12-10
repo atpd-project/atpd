@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 pub type SupervisorSnapshot = crate::supervisor::ServiceSnapshot;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeApiSnapshot {
     pub valid: bool,
     pub version_valid: bool,
@@ -17,6 +17,7 @@ pub struct NativeApiSnapshot {
     pub status: crate::nativeapi::SingboxStatus,
     pub version: [u8; 128],
     pub clash_mode: [u8; 64],
+    pub clash_modes: Vec<String>,
 }
 
 impl Default for NativeApiSnapshot {
@@ -30,6 +31,7 @@ impl Default for NativeApiSnapshot {
             status: crate::nativeapi::SingboxStatus::default(),
             version: [0; 128],
             clash_mode: [0; 64],
+            clash_modes: Vec::new(),
         }
     }
 }
@@ -55,6 +57,7 @@ impl NativeApiSnapshot {
             status: snap.status,
             version,
             clash_mode,
+            clash_modes: snap.clash_modes.clone(),
         }
     }
 
@@ -77,11 +80,12 @@ impl NativeApiSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StatusSnapshot {
     pub collected_at_ms: u64,
     pub emoji_enabled: bool,
     pub core_type: crate::config::ResolvedCore,
+    pub honk_api_kind: crate::config::HonkApiKind,
     pub daemon_running: bool,
     pub api_port: i32,
     pub kernel_release: [u8; 256],
@@ -119,6 +123,7 @@ impl Default for StatusSnapshot {
             collected_at_ms: 0,
             emoji_enabled: true,
             core_type: crate::config::ResolvedCore::SingBox,
+            honk_api_kind: crate::config::HonkApiKind::Native,
             daemon_running: false,
             api_port: crate::config::DEFAULT_API_PORT,
             kernel_release: [0; 256],
@@ -443,16 +448,21 @@ pub fn collect(
     vpn: &crate::context::VpnSnapshot,
 ) -> StatusSnapshot {
     let core_type = cfg.resolved_core();
+    let honk_api_kind = cfg.honk_api_kind();
     let mut out = StatusSnapshot {
         collected_at_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64),
         emoji_enabled: cfg.core.ui_emoji_enabled,
         core_type,
+        honk_api_kind,
         api_port: if cfg.api.port > 0 {
             cfg.api.port
         } else {
-            core_type.default_api_port()
+            match core_type {
+                crate::config::ResolvedCore::SingBox => core_type.default_api_port(),
+                crate::config::ResolvedCore::Honk => honk_api_kind.default_port(),
+            }
         },
         ..Default::default()
     };
@@ -616,6 +626,21 @@ mod tests {
         };
         let snapshot = collect(&cfg, &supervisor, &api, &vpn);
         assert_eq!(snapshot.core_type, crate::config::ResolvedCore::Honk);
-        assert_eq!(snapshot.api_port, crate::config::DEFAULT_HONK_API_PORT);
+        assert_eq!(snapshot.honk_api_kind, crate::config::HonkApiKind::Native);
+        assert_eq!(
+            snapshot.api_port,
+            crate::config::DEFAULT_HONK_NATIVE_API_PORT
+        );
+
+        cfg.core.honk_api_kind = crate::config::HonkApiKind::Clash;
+        let clash_snapshot = collect(&cfg, &supervisor, &api, &vpn);
+        assert_eq!(
+            clash_snapshot.honk_api_kind,
+            crate::config::HonkApiKind::Clash
+        );
+        assert_eq!(
+            clash_snapshot.api_port,
+            crate::config::DEFAULT_HONK_API_PORT
+        );
     }
 }

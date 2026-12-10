@@ -4,6 +4,7 @@
 
 pub mod clash;
 pub mod client;
+pub mod honk_native;
 pub mod proto;
 pub mod status;
 
@@ -12,9 +13,10 @@ mod tests;
 
 pub use clash::ClashClient;
 pub use client::{Client, ClientError};
+pub use honk_native::HonkNativeClient;
 pub use status::{ApiSnapshot, SingboxClashModeStatus, SingboxStatus};
 
-use crate::config::{Config, ResolvedCore};
+use crate::config::{Config, HonkApiKind, ResolvedCore};
 use crate::context::{VpnChange, VpnState};
 use crate::reactor::Waker;
 use std::io;
@@ -38,6 +40,7 @@ struct ApiSnapshotCandidate {
     status: SingboxStatus,
     version: String,
     clash_mode: String,
+    clash_modes: Vec<String>,
     default_mode: Option<String>,
 }
 
@@ -58,6 +61,7 @@ struct VpnRequest {
 pub enum ApiClient {
     SingBox(Client),
     Honk(ClashClient),
+    HonkNative(HonkNativeClient),
 }
 
 impl ApiClient {
@@ -65,7 +69,10 @@ impl ApiClient {
         let port = if cfg.api.port > 0 {
             cfg.api.port as u16
         } else {
-            cfg.resolved_core().default_api_port() as u16
+            match cfg.resolved_core() {
+                ResolvedCore::SingBox => ResolvedCore::SingBox.default_api_port() as u16,
+                ResolvedCore::Honk => cfg.honk_api_kind().default_port() as u16,
+            }
         };
         match cfg.resolved_core() {
             ResolvedCore::SingBox => Ok(Self::SingBox(Client::new(
@@ -74,12 +81,20 @@ impl ApiClient {
                 &cfg.api.secret,
                 timeout,
             )?)),
-            ResolvedCore::Honk => Ok(Self::Honk(ClashClient::new(
-                &cfg.api.host,
-                port,
-                &cfg.api.secret,
-                timeout,
-            )?)),
+            ResolvedCore::Honk => match cfg.honk_api_kind() {
+                HonkApiKind::Native => Ok(Self::HonkNative(HonkNativeClient::new(
+                    &cfg.api.host,
+                    port,
+                    &cfg.api.secret,
+                    timeout,
+                )?)),
+                HonkApiKind::Clash => Ok(Self::Honk(ClashClient::new(
+                    &cfg.api.host,
+                    port,
+                    &cfg.api.secret,
+                    timeout,
+                )?)),
+            },
         }
     }
 
@@ -88,13 +103,18 @@ impl ApiClient {
     }
 
     pub fn api_ready(&self) -> bool {
-        self.get_status().is_ok()
+        match self {
+            ApiClient::SingBox(c) => c.get_status().is_ok(),
+            ApiClient::Honk(c) => c.health_check().is_ok(),
+            ApiClient::HonkNative(c) => c.health_check().is_ok(),
+        }
     }
 
     pub fn get_status(&self) -> Result<SingboxStatus, ClientError> {
         match self {
             ApiClient::SingBox(c) => c.get_status(),
             ApiClient::Honk(c) => c.get_status(),
+            ApiClient::HonkNative(c) => c.get_status(),
         }
     }
 
@@ -102,6 +122,7 @@ impl ApiClient {
         match self {
             ApiClient::SingBox(c) => c.get_version(),
             ApiClient::Honk(c) => c.get_version(),
+            ApiClient::HonkNative(c) => c.get_version(),
         }
     }
 
@@ -109,6 +130,7 @@ impl ApiClient {
         match self {
             ApiClient::SingBox(c) => c.get_clash_mode_status(),
             ApiClient::Honk(c) => c.get_clash_mode_status(),
+            ApiClient::HonkNative(c) => c.get_clash_mode_status(),
         }
     }
 
@@ -116,6 +138,7 @@ impl ApiClient {
         match self {
             ApiClient::SingBox(c) => c.set_clash_mode(mode),
             ApiClient::Honk(c) => c.set_clash_mode(mode),
+            ApiClient::HonkNative(c) => c.set_clash_mode(mode),
         }
     }
 }
@@ -189,6 +212,7 @@ impl ApiHandle {
             self.snapshot.status = candidate.status;
             self.snapshot.version = candidate.version;
             self.snapshot.clash_mode = candidate.clash_mode;
+            self.snapshot.clash_modes = candidate.clash_modes;
             self.default_mode = candidate.default_mode;
         }
     }
@@ -463,6 +487,7 @@ fn refresh_candidate(client: &ApiClient, err: &mut String) -> ApiSnapshotCandida
         Ok(mode_status) if !mode_status.current_mode.is_empty() => {
             next.clash_mode_valid = true;
             next.clash_mode = mode_status.current_mode;
+            next.clash_modes = mode_status.modes;
         }
         Ok(_) => *err = "GetClashModeStatus: empty current mode".to_string(),
         Err(e) => *err = format!("GetClashModeStatus: {}", e),

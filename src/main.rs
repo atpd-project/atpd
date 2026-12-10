@@ -233,19 +233,26 @@ fn terminal_width() -> usize {
 
 fn do_status(opts: &CliOptions, config: &Config) -> i32 {
     let socket_path = resolve_socket_path(config);
-    let mut width = terminal_width();
-    if width > 200 {
-        width = 200;
-    }
-    let command = if width > 0 {
-        format!("status {}\n", width)
+    if opts.json {
+        if let Ok(resp) = crate::ipc::query_daemon(&socket_path, "status-json\n") {
+            print!("{}", resp);
+            return 0;
+        }
     } else {
-        "status\n".to_string()
-    };
+        let mut width = terminal_width();
+        if width > 200 {
+            width = 200;
+        }
+        let command = if width > 0 {
+            format!("status {}\n", width)
+        } else {
+            "status\n".to_string()
+        };
 
-    if let Ok(resp) = crate::ipc::query_daemon(&socket_path, &command) {
-        print!("{}", resp);
-        return 0;
+        if let Ok(resp) = crate::ipc::query_daemon(&socket_path, &command) {
+            print!("{}", resp);
+            return 0;
+        }
     }
 
     // Offline inspection when daemon is stopped
@@ -267,8 +274,17 @@ fn do_status(opts: &CliOptions, config: &Config) -> i32 {
         transitions: 0,
     };
     let snapshot = crate::status::collect(config, &supervisor_snap, &api_snap, &vpn_snap);
-    let rendered = crate::ui::dashboard::status_render_to_string(&snapshot, width, opts.no_color);
-    print!("{}", rendered);
+    if opts.json {
+        println!("{}", crate::ui::dashboard::status_json_to_string(&snapshot));
+    } else {
+        let mut width = terminal_width();
+        if width > 200 {
+            width = 200;
+        }
+        let rendered =
+            crate::ui::dashboard::status_render_to_string(&snapshot, width, opts.no_color);
+        print!("{}", rendered);
+    }
     0
 }
 

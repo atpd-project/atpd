@@ -37,4 +37,5 @@ pub struct ApiSnapshot {
     pub status: SingboxStatus,
     pub version: String,
     pub clash_mode: String,
+    pub clash_modes: Vec<String>,
 }

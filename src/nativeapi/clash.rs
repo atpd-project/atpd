@@ -44,65 +44,7 @@ impl ClashClient {
             extra,
             body,
             MAX_CLASH_RESPONSE_BYTES,
-            |raw, eof| {
-                if !eof {
-                    return Ok(None);
-                }
-                let hend = raw
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                    .ok_or(ClientError::IncompleteResponse)?;
-                let header_str = std::str::from_utf8(&raw[..hend])
-                    .map_err(|_| ClientError::Proto(ProtoError::InvalidString))?;
-
-                let mut lines = header_str.split("\r\n");
-                let status_line = lines.next().ok_or(ClientError::IncompleteResponse)?;
-                let status_code: u16 = status_line
-                    .split_ascii_whitespace()
-                    .nth(1)
-                    .and_then(|s| s.parse().ok())
-                    .ok_or(ClientError::IncompleteResponse)?;
-
-                let mut content_length: Option<usize> = None;
-                let mut is_chunked = false;
-                for line in lines {
-                    if let Some((k, v)) = line.split_once(':') {
-                        let k_low = k.trim().to_ascii_lowercase();
-                        let v_trim = v.trim();
-                        if k_low == "content-length" {
-                            content_length = v_trim.parse().ok();
-                        } else if k_low == "transfer-encoding"
-                            && v_trim.to_ascii_lowercase().contains("chunked")
-                        {
-                            is_chunked = true;
-                        }
-                    }
-                }
-
-                let raw_body = &raw[hend + 4..];
-                let parsed_body = if is_chunked {
-                    decode_chunked_body(raw_body)?
-                } else if let Some(cl) = content_length {
-                    if cl > MAX_CLASH_RESPONSE_BYTES {
-                        return Err(ClientError::Proto(ProtoError::BufferOverflow));
-                    }
-                    if raw_body.len() < cl {
-                        return Err(ClientError::IncompleteResponse);
-                    }
-                    raw_body[..cl].to_vec()
-                } else {
-                    raw_body.to_vec()
-                };
-
-                if !(200..300).contains(&status_code) {
-                    return Err(ClientError::Io(io::Error::other(format!(
-                        "HTTP {} from Clash API",
-                        status_code
-                    ))));
-                }
-
-                Ok(Some((status_code, parsed_body)))
-            },
+            |raw, eof| parse_http_json_response(raw, eof, MAX_CLASH_RESPONSE_BYTES, "Clash API"),
         )
     }
 
@@ -178,7 +120,72 @@ impl ClashClient {
     }
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, ClientError> {
+pub(super) fn parse_http_json_response(
+    raw: &[u8],
+    eof: bool,
+    max_bytes: usize,
+    api_name: &str,
+) -> Result<Option<(u16, Vec<u8>)>, ClientError> {
+    if !eof {
+        return Ok(None);
+    }
+    let hend = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or(ClientError::IncompleteResponse)?;
+    let header_str = std::str::from_utf8(&raw[..hend])
+        .map_err(|_| ClientError::Proto(ProtoError::InvalidString))?;
+
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().ok_or(ClientError::IncompleteResponse)?;
+    let status_code: u16 = status_line
+        .split_ascii_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or(ClientError::IncompleteResponse)?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let k_low = k.trim().to_ascii_lowercase();
+            let v_trim = v.trim();
+            if k_low == "content-length" {
+                content_length = v_trim.parse().ok();
+            } else if k_low == "transfer-encoding"
+                && v_trim.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let raw_body = &raw[hend + 4..];
+    let parsed_body = if is_chunked {
+        decode_chunked_body(raw_body, max_bytes)?
+    } else if let Some(cl) = content_length {
+        if cl > max_bytes {
+            return Err(ClientError::Proto(ProtoError::BufferOverflow));
+        }
+        if raw_body.len() < cl {
+            return Err(ClientError::IncompleteResponse);
+        }
+        raw_body[..cl].to_vec()
+    } else {
+        raw_body.to_vec()
+    };
+
+    if !(200..300).contains(&status_code) {
+        return Err(ClientError::Io(io::Error::other(format!(
+            "HTTP {} from {}",
+            status_code, api_name
+        ))));
+    }
+
+    Ok(Some((status_code, parsed_body)))
+}
+
+fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, ClientError> {
     let mut out = Vec::new();
     let mut pos = 0;
 
@@ -197,7 +204,7 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, ClientError> {
         if chunk_len == 0 {
             return Ok(out);
         }
-        if out.len().saturating_add(chunk_len) > MAX_CLASH_RESPONSE_BYTES {
+        if out.len().saturating_add(chunk_len) > max_bytes {
             return Err(ClientError::Proto(ProtoError::BufferOverflow));
         }
         if raw.len().saturating_sub(pos) < chunk_len + 2 {

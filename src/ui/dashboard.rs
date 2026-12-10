@@ -3,9 +3,11 @@
 //! Mirrors `src/status_render.c` as pure string builders.
 //! Produces byte-identical output to C for the same snapshot and terminal parameters.
 
+use crate::config::{HonkApiKind, ResolvedCore};
 use crate::status::StatusSnapshot;
 use crate::supervisor::ServiceState;
 use crate::ui::{UiRenderCtx, COLOR_GREEN, COLOR_RED, COLOR_YELLOW};
+use crate::utils::json::JsonValue;
 
 pub fn format_uptime(seconds: i32) -> String {
     if seconds < 0 {
@@ -160,11 +162,6 @@ fn render_proxy<W: std::fmt::Write>(
     };
     let threads = format_int(snapshot.singbox_thread_count);
     let fds = format_int(snapshot.singbox_fd_count);
-    let goroutines = if snapshot.native_api.valid && snapshot.native_api.status.goroutines >= 0 {
-        snapshot.native_api.status.goroutines.to_string()
-    } else {
-        "N/A".to_string()
-    };
     let version = if snapshot.native_api.version_valid {
         snapshot.native_api.version_str()
     } else {
@@ -177,7 +174,15 @@ fn render_proxy<W: std::fmt::Write>(
     ui.table_subrow("├─", "Peak Memory", &hwm)?;
     ui.table_subrow("├─", "CPU", &cpu)?;
     ui.table_subrow("├─", "Threads", &threads)?;
-    ui.table_subrow("├─", "Goroutines", &goroutines)?;
+    if snapshot.core_type != ResolvedCore::Honk {
+        let goroutines = if snapshot.native_api.valid && snapshot.native_api.status.goroutines >= 0
+        {
+            snapshot.native_api.status.goroutines.to_string()
+        } else {
+            "N/A".to_string()
+        };
+        ui.table_subrow("├─", "Goroutines", &goroutines)?;
+    }
     ui.table_subrow("├─", "FDs", &fds)?;
     ui.table_subrow("└─", "Version", version)?;
     ui.table_end()?;
@@ -188,11 +193,14 @@ fn render_api<W: std::fmt::Write>(
     ui: &mut UiRenderCtx<W>,
     snapshot: &StatusSnapshot,
 ) -> std::fmt::Result {
-    let api = format!(
-        "{} (Port {})",
-        snapshot.core_type.spec().api_label,
-        snapshot.api_port
-    );
+    let api_label = match snapshot.core_type {
+        ResolvedCore::SingBox => snapshot.core_type.spec().api_label,
+        ResolvedCore::Honk => match snapshot.honk_api_kind {
+            HonkApiKind::Native => "Honk Native API",
+            HonkApiKind::Clash => snapshot.core_type.spec().api_label,
+        },
+    };
+    let api = format!("{} (Port {})", api_label, snapshot.api_port);
     let clash_mode = if snapshot.native_api.clash_mode_valid {
         snapshot.native_api.clash_mode_str()
     } else {
@@ -362,6 +370,154 @@ pub fn status_summary_to_string(snapshot: &StatusSnapshot) -> String {
     let mut buf = String::with_capacity(512);
     let _ = status_render_summary(&mut buf, snapshot);
     buf
+}
+
+fn infer_vpn_type(iface: &str) -> &'static str {
+    if iface.starts_with("ipsec") || iface.starts_with("xfrm") {
+        "ipsec"
+    } else if iface.starts_with("tun") || iface.starts_with("utun") {
+        "tun"
+    } else if iface.starts_with("wg") {
+        "wireguard"
+    } else {
+        "vpn"
+    }
+}
+
+pub fn status_json_to_string(snapshot: &StatusSnapshot) -> String {
+    let iface = snapshot.vpn.iface_str();
+    let vpn_active = snapshot.vpn.state == crate::context::VpnState::Ready && !iface.is_empty();
+    let api_engine = match snapshot.core_type {
+        ResolvedCore::SingBox => "sing-box-native",
+        ResolvedCore::Honk => match snapshot.honk_api_kind {
+            HonkApiKind::Native => "honk-native",
+            HonkApiKind::Clash => "clash",
+        },
+    };
+    let core_running = snapshot.singbox_state == ServiceState::Running && snapshot.singbox_pid > 0;
+    let memory_bytes = if snapshot.native_api.status.memory > 0 {
+        snapshot.native_api.status.memory
+    } else if snapshot.singbox_rss_kb > 0 {
+        (snapshot.singbox_rss_kb as u64).saturating_mul(1024)
+    } else {
+        0
+    };
+    let tcp_cong = snapshot.tcp_congestion_str();
+
+    let payload = JsonValue::Object(vec![
+        (
+            "daemon_running".to_string(),
+            JsonValue::Bool(snapshot.daemon_running),
+        ),
+        (
+            "daemon_pid".to_string(),
+            if snapshot.atpd_pid > 0 {
+                JsonValue::Number(snapshot.atpd_pid.to_string())
+            } else {
+                JsonValue::Null
+            },
+        ),
+        (
+            "core_type".to_string(),
+            JsonValue::String(snapshot.core_type.display_name().to_string()),
+        ),
+        ("core_running".to_string(), JsonValue::Bool(core_running)),
+        (
+            "core_pid".to_string(),
+            if snapshot.singbox_pid > 0 {
+                JsonValue::Number(snapshot.singbox_pid.to_string())
+            } else {
+                JsonValue::Null
+            },
+        ),
+        (
+            "uptime_sec".to_string(),
+            JsonValue::Number(snapshot.atpd_uptime_sec.max(0).to_string()),
+        ),
+        (
+            "api_engine".to_string(),
+            JsonValue::String(api_engine.to_string()),
+        ),
+        (
+            "api_port".to_string(),
+            JsonValue::Number(snapshot.api_port.to_string()),
+        ),
+        (
+            "api_ready".to_string(),
+            JsonValue::Bool(snapshot.native_api.valid),
+        ),
+        (
+            "version".to_string(),
+            if snapshot.native_api.version_valid {
+                JsonValue::String(snapshot.native_api.version_str().to_string())
+            } else {
+                JsonValue::Null
+            },
+        ),
+        (
+            "current_mode".to_string(),
+            if snapshot.native_api.clash_mode_valid {
+                JsonValue::String(snapshot.native_api.clash_mode_str().to_string())
+            } else {
+                JsonValue::Null
+            },
+        ),
+        (
+            "mode_list".to_string(),
+            JsonValue::Array(
+                snapshot
+                    .native_api
+                    .clash_modes
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        ),
+        ("vpn_active".to_string(), JsonValue::Bool(vpn_active)),
+        (
+            "vpn_interface".to_string(),
+            if vpn_active {
+                JsonValue::String(iface.to_string())
+            } else {
+                JsonValue::Null
+            },
+        ),
+        (
+            "vpn_type".to_string(),
+            if vpn_active {
+                JsonValue::String(infer_vpn_type(iface).to_string())
+            } else {
+                JsonValue::Null
+            },
+        ),
+        (
+            "tcp_congestion".to_string(),
+            if !tcp_cong.is_empty() {
+                JsonValue::String(tcp_cong.to_string())
+            } else {
+                JsonValue::Null
+            },
+        ),
+        (
+            "uplink_total".to_string(),
+            JsonValue::Number(snapshot.native_api.status.uplink_total.max(0).to_string()),
+        ),
+        (
+            "downlink_total".to_string(),
+            JsonValue::Number(snapshot.native_api.status.downlink_total.max(0).to_string()),
+        ),
+        (
+            "connections".to_string(),
+            JsonValue::Number(snapshot.native_api.status.connections_out.max(0).to_string()),
+        ),
+        (
+            "memory_bytes".to_string(),
+            JsonValue::Number(memory_bytes.to_string()),
+        ),
+    ]);
+
+    payload.to_string()
 }
 
 #[cfg(test)]
@@ -627,6 +783,7 @@ mod tests {
         let mut snapshot = StatusSnapshot {
             emoji_enabled: false,
             core_type: crate::config::ResolvedCore::Honk,
+            honk_api_kind: crate::config::HonkApiKind::Clash,
             daemon_running: true,
             api_port: 9090,
             atpd_pid: 1000,
@@ -643,11 +800,134 @@ mod tests {
         let rendered = status_render_to_string(&snapshot, 0, true);
         assert!(rendered.contains("Clash API (Port 9090)"));
         assert!(rendered.contains("honk 0.2.0"));
+        assert!(!rendered.contains("Goroutines"));
         assert!(rendered.contains("N/A"));
+
+        snapshot.honk_api_kind = crate::config::HonkApiKind::Native;
+        snapshot.api_port = 9527;
+        let native_rendered = status_render_to_string(&snapshot, 0, true);
+        assert!(native_rendered.contains("Honk Native API (Port 9527)"));
+        assert!(!native_rendered.contains("Clash API (Port"));
 
         let summary = status_summary_to_string(&snapshot);
         assert!(summary.contains("honk:      RUNNING / healthy (PID: 2000)"));
         assert!(summary.contains("Data path: honk eBPF datapath"));
+    }
+
+    #[test]
+    fn test_status_json_serialization() {
+        let mut tcp_congestion = [0u8; 32];
+        tcp_congestion[..3].copy_from_slice(b"bbr");
+
+        let mut vpn = StatusSnapshot::default().vpn;
+        vpn.state = crate::context::VpnState::Ready;
+        vpn.iface[..6].copy_from_slice(b"ipsec0");
+
+        let mut snapshot = StatusSnapshot {
+            core_type: ResolvedCore::Honk,
+            honk_api_kind: HonkApiKind::Native,
+            daemon_running: true,
+            api_port: 9527,
+            tcp_congestion,
+            atpd_pid: 1001,
+            atpd_uptime_sec: 321,
+            singbox_pid: 2002,
+            singbox_state: ServiceState::Running,
+            singbox_healthy: true,
+            vpn,
+            ..Default::default()
+        };
+        snapshot.native_api.valid = true;
+        snapshot.native_api.version_valid = true;
+        snapshot.native_api.version[..10].copy_from_slice(b"honk 0.2.0");
+        snapshot.native_api.clash_mode_valid = true;
+        snapshot.native_api.clash_mode[..4].copy_from_slice(b"Rule");
+        snapshot.native_api.clash_modes = vec![
+            "Rule".to_string(),
+            "Global".to_string(),
+            "Direct".to_string(),
+            "Google VPN".to_string(),
+        ];
+        snapshot.native_api.status.uplink_total = 1024;
+        snapshot.native_api.status.downlink_total = 4096;
+        snapshot.native_api.status.connections_out = 7;
+        snapshot.native_api.status.memory = 16_777_216;
+
+        let raw = status_json_to_string(&snapshot);
+        assert!(!raw.contains('\n'), "status --json must be a single line");
+        let parsed = crate::utils::json::parse_str(&raw).expect("valid JSON");
+        assert_eq!(
+            parsed.get("daemon_running").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            parsed.get("daemon_pid").and_then(|v| v.as_i64()),
+            Some(1001)
+        );
+        assert_eq!(
+            parsed.get("core_type").and_then(|v| v.as_str()),
+            Some("honk")
+        );
+        assert_eq!(
+            parsed.get("core_running").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(parsed.get("core_pid").and_then(|v| v.as_i64()), Some(2002));
+        assert_eq!(parsed.get("uptime_sec").and_then(|v| v.as_i64()), Some(321));
+        assert_eq!(
+            parsed.get("api_engine").and_then(|v| v.as_str()),
+            Some("honk-native")
+        );
+        assert_eq!(parsed.get("api_port").and_then(|v| v.as_i64()), Some(9527));
+        assert_eq!(
+            parsed.get("api_ready").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            parsed.get("version").and_then(|v| v.as_str()),
+            Some("honk 0.2.0")
+        );
+        assert_eq!(
+            parsed.get("current_mode").and_then(|v| v.as_str()),
+            Some("Rule")
+        );
+        let modes: Vec<&str> = parsed
+            .get("mode_list")
+            .and_then(|v| v.as_array())
+            .expect("mode_list array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(modes, vec!["Rule", "Global", "Direct", "Google VPN"]);
+        assert_eq!(
+            parsed.get("vpn_active").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            parsed.get("vpn_interface").and_then(|v| v.as_str()),
+            Some("ipsec0")
+        );
+        assert_eq!(
+            parsed.get("vpn_type").and_then(|v| v.as_str()),
+            Some("ipsec")
+        );
+        assert_eq!(
+            parsed.get("tcp_congestion").and_then(|v| v.as_str()),
+            Some("bbr")
+        );
+        assert_eq!(
+            parsed.get("uplink_total").and_then(|v| v.as_i64()),
+            Some(1024)
+        );
+        assert_eq!(
+            parsed.get("downlink_total").and_then(|v| v.as_i64()),
+            Some(4096)
+        );
+        assert_eq!(parsed.get("connections").and_then(|v| v.as_i64()), Some(7));
+        assert_eq!(
+            parsed.get("memory_bytes").and_then(|v| v.as_u64()),
+            Some(16_777_216)
+        );
     }
 
     #[test]
@@ -695,7 +975,7 @@ mod tests {
         for (no_color, emoji) in [(false, true), (true, true), (true, false)] {
             let snapshot = StatusSnapshot {
                 emoji_enabled: emoji,
-                ..snapshot
+                ..snapshot.clone()
             };
             for width in [30, 45, 60, 80, 120, 200] {
                 let rendered = status_render_to_string(&snapshot, width, no_color);
