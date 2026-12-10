@@ -415,6 +415,8 @@ pub fn service_spawn_for_core(
     let drop_privileges = is_root;
     let target_uid = creds.uid;
     let target_gid = creds.gid;
+    // SAFETY: getpid is async-signal-safe and always succeeds.
+    let parent_pid = unsafe { libc::getpid() };
 
     // SAFETY: pre_exec is an unsafe method on CommandExt that configures process execution before exec.
     unsafe {
@@ -445,6 +447,14 @@ pub fn service_spawn_for_core(
                 if libc::setresuid(target_uid, target_uid, target_uid) < 0 {
                     return Err(io::Error::last_os_error());
                 }
+            }
+
+            // Ensure the managed core receives SIGTERM if atpd is ever SIGKILLed (e.g. OOM or KSU unload).
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
             }
 
             Ok(())

@@ -60,10 +60,7 @@ fn is_api_port_in_use(host: &str, port: i32) -> bool {
     };
     let addr = match host.parse::<std::net::IpAddr>() {
         Ok(ip) if !ip.is_unspecified() => std::net::SocketAddr::new(ip, port),
-        _ => std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            port,
-        ),
+        _ => std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
     };
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok()
 }
@@ -191,8 +188,9 @@ fn do_stop(opts: &CliOptions, config: &Config) -> i32 {
         }
     }
 
+    let wait_tenths = (config.service.stop_timeout_sec.clamp(1, 60) + 2).max(5) * 10;
     let mut stopped = false;
-    for _ in 0..50 {
+    for _ in 0..wait_tenths {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if !process_matches_identity(&identity) {
             stopped = true;
