@@ -509,7 +509,14 @@ pub fn status_json_to_string(snapshot: &StatusSnapshot) -> String {
         ),
         (
             "connections".to_string(),
-            JsonValue::Number(snapshot.native_api.status.connections_out.max(0).to_string()),
+            JsonValue::Number(
+                snapshot
+                    .native_api
+                    .status
+                    .connections_out
+                    .max(0)
+                    .to_string(),
+            ),
         ),
         (
             "memory_bytes".to_string(),
