@@ -54,12 +54,40 @@ fn preflight_startup(config: &Config) -> i32 {
     0
 }
 
+fn is_api_port_in_use(host: &str, port: i32) -> bool {
+    let Ok(port) = u16::try_from(port) else {
+        return false;
+    };
+    let addr = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) if !ip.is_unspecified() => std::net::SocketAddr::new(ip, port),
+        _ => std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        ),
+    };
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok()
+}
+
 fn do_start(opts: &CliOptions, config: &Config, config_path: &Path) -> i32 {
-    if preflight_startup(config) != 0 {
+    let pid_path = resolve_pid_path(opts, config);
+    if let Ok(existing) = read_pid_identity(&pid_path) {
+        if process_matches_identity(&existing) {
+            eprintln!("Error: atpd is already running (PID: {})", existing.pid);
+            return 1;
+        }
+    }
+
+    if is_api_port_in_use(&config.api.host, config.api.port) {
+        eprintln!(
+            "Error: API port {}:{} is already in use by another process",
+            config.api.host, config.api.port
+        );
         return 1;
     }
 
-    let pid_path = resolve_pid_path(opts, config);
+    if preflight_startup(config) != 0 {
+        return 1;
+    }
 
     println!("Starting atpd...");
     let _ = io::stdout().flush();
