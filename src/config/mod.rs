@@ -129,6 +129,7 @@ pub struct CoreConfig {
     pub pid_file: String,
     pub log_file: String,
     pub tcp_congestion: String,
+    pub ipc_allowed_uid: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +379,7 @@ impl Default for Config {
                 pid_file: ATP_PID_FILE.to_string(),
                 log_file: ATP_LOG_FILE.to_string(),
                 tcp_congestion: "auto".to_string(),
+                ipc_allowed_uid: None,
             },
             interface: InterfaceConfig {
                 vpn_auto_mode: true,
@@ -1083,6 +1085,10 @@ pub fn classify_reload(current: &Config, candidate: &Config) -> ReloadClassifica
     if current.core.log_file != candidate.core.log_file {
         changes |= ReloadChanges::REQUIRES_RESTART;
         restart_fields.push("LOG_FILE");
+    }
+    if current.core.ipc_allowed_uid != candidate.core.ipc_allowed_uid {
+        changes |= ReloadChanges::REQUIRES_RESTART;
+        restart_fields.push("IPC_ALLOWED_UID");
     }
     if current.core.core_user != candidate.core.core_user
         || current.core.core_group != candidate.core.core_group

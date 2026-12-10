@@ -37,6 +37,7 @@ fn default_test_config(port: u16) -> Config {
             pid_file: String::new(),
             log_file: String::new(),
             tcp_congestion: String::new(),
+            ipc_allowed_uid: None,
         },
         interface: InterfaceConfig {
             vpn_auto_mode: true,

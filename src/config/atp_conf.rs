@@ -139,6 +139,12 @@ fn parse_key_value(spec: &ConfigKeySpec, k: &str, v: &str, cfg: &mut Config) -> 
                     }
                     cfg.interface.vpn_bypass_pref = value;
                 }
+                "IPC_ALLOWED_UID" => {
+                    if value < 0 {
+                        return Err(());
+                    }
+                    cfg.core.ipc_allowed_uid = Some(value as u32);
+                }
                 _ => return Err(()),
             }
             Ok(())

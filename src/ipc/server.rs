@@ -122,7 +122,12 @@ impl IpcServer {
         prepare_socket_path(&path)?;
 
         let listener = UnixListener::bind(&path)?;
-        let setup = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        let socket_mode = if allowed_uid != rustix::process::geteuid().as_raw() {
+            0o666
+        } else {
+            0o600
+        };
+        let setup = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(socket_mode))
             .and_then(|_| listener.set_nonblocking(true))
             .and_then(|_| reactor.add_fd(listener.as_raw_fd(), READ | EDGE, listen_token));
         if let Err(e) = setup {

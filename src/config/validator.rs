@@ -90,6 +90,12 @@ pub const CONFIG_SCHEMA: &[ConfigKeySpec] = &[
         allow_empty: false,
     },
     ConfigKeySpec {
+        name: "IPC_ALLOWED_UID",
+        value_type: ConfigValueType::Int,
+        canonical_name: "IPC_ALLOWED_UID",
+        allow_empty: false,
+    },
+    ConfigKeySpec {
         name: "UI_EMOJI_ENABLED",
         value_type: ConfigValueType::Bool,
         canonical_name: "UI_EMOJI_ENABLED",

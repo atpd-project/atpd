@@ -317,7 +317,10 @@ impl App {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let allowed_uid = rustix::process::geteuid().as_raw();
+        let allowed_uid = config
+            .core
+            .ipc_allowed_uid
+            .unwrap_or_else(|| rustix::process::geteuid().as_raw());
         let ipc = IpcServer::new(
             &socket_path,
             allowed_uid,
