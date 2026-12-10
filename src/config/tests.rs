@@ -1,8 +1,8 @@
 #![cfg(test)]
 
 use crate::config::{
-    classify_reload, load, prepare_reload, Config, ConfigError, CoreType, ReloadChanges,
-    ResolvedCore, AF_INET, AF_INET6, DEFAULT_HONK_API_PORT,
+    classify_reload, load, prepare_reload, Config, ConfigError, CoreType, HonkApiKind,
+    ReloadChanges, ResolvedCore, AF_INET, AF_INET6, DEFAULT_HONK_NATIVE_API_PORT,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -633,7 +633,8 @@ fn test_core_auto_detection() {
     std::fs::write(&dae_path, "global {}\n").expect("write config.dae");
     let cfg_dae_only = load(&conf_path).expect("dae only load");
     assert_eq!(cfg_dae_only.resolved_core(), ResolvedCore::Honk);
-    assert_eq!(cfg_dae_only.api.port, DEFAULT_HONK_API_PORT);
+    assert_eq!(cfg_dae_only.honk_api_kind(), HonkApiKind::Native);
+    assert_eq!(cfg_dae_only.api.port, DEFAULT_HONK_NATIVE_API_PORT);
 
     // 3. bin/honk-core + config.dae -> Honk
     let bin_dir = dir.join("bin");
@@ -726,7 +727,8 @@ fn test_honk_dae_wildcard_and_ipv6() {
     let dae_plain = "global { log_level: info }\n";
     std::fs::write(dir.join("config.dae"), dae_plain).expect("write plain dae");
     let cfg_plain = load(&conf_path).expect("plain dae");
-    assert_eq!(cfg_plain.api.port, DEFAULT_HONK_API_PORT);
+    assert_eq!(cfg_plain.honk_api_kind(), HonkApiKind::Native);
+    assert_eq!(cfg_plain.api.port, DEFAULT_HONK_NATIVE_API_PORT);
 }
 
 #[test]
@@ -817,4 +819,117 @@ fn test_honk_dae_bare_values_and_form_feed() {
     assert_eq!(cfg.api.host, "127.0.0.1");
     assert_eq!(cfg.api.port, 9191);
     assert_eq!(cfg.api.secret, "bare-sec");
+}
+
+#[test]
+fn test_honk_dae_native_api_with_listener_free_mode_list() {
+    let (dir, _guard) = create_temp_dir();
+    let dae = r#"
+experimental {
+    native_api {
+        enabled: true
+        listen: '127.0.0.1:9527'
+        secret: 'tok-123'
+    }
+    clash_api {
+        default_mode: Rule
+        mode_list: ['Google VPN']
+    }
+}
+"#;
+    std::fs::write(dir.join("config.dae"), dae).expect("write config.dae");
+    let (conf_path, _cg) = create_temp_conf(&format!(
+        "DATA_DIR={}\nCORE_TYPE=honk\n",
+        dir.to_string_lossy()
+    ));
+    let cfg = load(&conf_path).expect("load native_api dae");
+    assert_eq!(cfg.honk_api_kind(), HonkApiKind::Native);
+    assert_eq!(cfg.api.host, "127.0.0.1");
+    assert_eq!(cfg.api.port, 9527);
+    assert_eq!(cfg.api.secret, "tok-123");
+}
+
+#[test]
+fn test_honk_dae_clash_api_backward_compat() {
+    let (dir, _guard) = create_temp_dir();
+    let dae = r#"
+experimental {
+    clash_api {
+        external_controller: '127.0.0.1:9090'
+        secret: 'cls'
+    }
+}
+"#;
+    std::fs::write(dir.join("config.dae"), dae).expect("write config.dae");
+    let (conf_path, _cg) = create_temp_conf(&format!(
+        "DATA_DIR={}\nCORE_TYPE=honk\n",
+        dir.to_string_lossy()
+    ));
+    let cfg = load(&conf_path).expect("load clash_api dae");
+    assert_eq!(cfg.honk_api_kind(), HonkApiKind::Clash);
+    assert_eq!(cfg.api.port, 9090);
+    assert_eq!(cfg.api.secret, "cls");
+}
+
+#[test]
+fn test_honk_dae_native_api_defaults_and_overrides() {
+    let (dir, _guard) = create_temp_dir();
+    // Enabled native_api without listen defaults to 9527, ignoring cache_file { enabled: true }
+    let dae = r#"
+experimental {
+    cache_file {
+        enabled: true
+    }
+    native_api {
+        enabled: true
+    }
+}
+"#;
+    std::fs::write(dir.join("config.dae"), dae).expect("write config.dae");
+    let (conf_path, _cg) = create_temp_conf(&format!(
+        "DATA_DIR={}\nCORE_TYPE=honk\n",
+        dir.to_string_lossy()
+    ));
+    let cfg = load(&conf_path).expect("load native_api defaults");
+    assert_eq!(cfg.honk_api_kind(), HonkApiKind::Native);
+    assert_eq!(cfg.api.port, DEFAULT_HONK_NATIVE_API_PORT);
+
+    // Unspaced bare native_api values + atp.conf override precedence
+    let dae_unspaced =
+        "experimental { native_api { enabled:true listen:127.0.0.1:9530 secret:dae-sec } }\n";
+    std::fs::write(dir.join("config.dae"), dae_unspaced).expect("write unspaced native_api");
+    let cfg_unspaced = load(&conf_path).expect("load unspaced native_api");
+    assert_eq!(cfg_unspaced.honk_api_kind(), HonkApiKind::Native);
+    assert_eq!(cfg_unspaced.api.port, 9530);
+    assert_eq!(cfg_unspaced.api.secret, "dae-sec");
+
+    let (conf_override, _og) = create_temp_conf(&format!(
+        "DATA_DIR={}\nCORE_TYPE=honk\nAPI_HOST=127.0.0.2\nAPI_PORT=9600\nAPI_SECRET=atp-sec\n",
+        dir.to_string_lossy()
+    ));
+    let cfg_override = load(&conf_override).expect("atp.conf override native_api");
+    assert_eq!(cfg_override.honk_api_kind(), HonkApiKind::Native);
+    assert_eq!(cfg_override.api.host, "127.0.0.2");
+    assert_eq!(cfg_override.api.port, 9600);
+    assert_eq!(cfg_override.api.secret, "atp-sec");
+
+    // native_api.enabled: false with clash_api.external_controller falls back to Clash
+    let dae_disabled_native = r#"
+experimental {
+    native_api {
+        enabled: false
+        listen: '127.0.0.1:9527'
+        secret: 'ignored'
+    }
+    clash_api {
+        external_controller: '127.0.0.1:9095'
+        secret: 'clash-sec'
+    }
+}
+"#;
+    std::fs::write(dir.join("config.dae"), dae_disabled_native).expect("write disabled native");
+    let cfg_clash = load(&conf_path).expect("load disabled native + clash");
+    assert_eq!(cfg_clash.honk_api_kind(), HonkApiKind::Clash);
+    assert_eq!(cfg_clash.api.port, 9095);
+    assert_eq!(cfg_clash.api.secret, "clash-sec");
 }

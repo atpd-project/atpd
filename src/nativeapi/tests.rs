@@ -26,6 +26,7 @@ fn default_test_config(port: u16) -> Config {
     Config {
         core: CoreConfig {
             core_type: crate::config::CoreType::Auto,
+            honk_api_kind: crate::config::HonkApiKind::Native,
             ui_emoji_enabled: false,
             log_timestamp: false,
             data_dir: String::new(),

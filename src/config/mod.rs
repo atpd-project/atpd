@@ -11,6 +11,7 @@ pub const AF_INET: i32 = 2;
 pub const AF_INET6: i32 = 10;
 pub const DEFAULT_API_PORT: i32 = 9080;
 pub const DEFAULT_HONK_API_PORT: i32 = 9090;
+pub const DEFAULT_HONK_NATIVE_API_PORT: i32 = 9527;
 pub const DEFAULT_API_HOST: &str = "127.0.0.1";
 pub const ATP_RUN_DIR: &str = "run";
 pub const ATP_PID_FILE: &str = "run/atpd.pid";
@@ -99,9 +100,26 @@ impl ResolvedCore {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HonkApiKind {
+    #[default]
+    Native,
+    Clash,
+}
+
+impl HonkApiKind {
+    pub fn default_port(self) -> i32 {
+        match self {
+            HonkApiKind::Native => DEFAULT_HONK_NATIVE_API_PORT,
+            HonkApiKind::Clash => DEFAULT_HONK_API_PORT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreConfig {
     pub core_type: CoreType,
+    pub honk_api_kind: HonkApiKind,
     pub ui_emoji_enabled: bool,
     pub log_timestamp: bool,
     pub data_dir: String,
@@ -350,6 +368,7 @@ impl Default for Config {
         Self {
             core: CoreConfig {
                 core_type: CoreType::Auto,
+                honk_api_kind: HonkApiKind::Native,
                 ui_emoji_enabled: true,
                 log_timestamp: true,
                 data_dir: get_app_dir(),
@@ -675,7 +694,12 @@ fn lex_dae(src: &str) -> Vec<(DaeTok, String)> {
                 break;
             }
             // Unspaced `key:value` for the keys we read (values keep host:port intact).
-            if c == b':' && matches!(&src[start..i], "external_controller" | "secret") {
+            if c == b':'
+                && matches!(
+                    &src[start..i],
+                    "external_controller" | "secret" | "enabled" | "listen"
+                )
+            {
                 break;
             }
             // Stop at ':' when it acts as key:value separator (not inside host:port or scheme://)
@@ -698,13 +722,28 @@ fn lex_dae(src: &str) -> Vec<(DaeTok, String)> {
     out
 }
 
-fn extract_dae_clash_api(content: &str) -> (Option<String>, Option<String>) {
+#[derive(Debug, Default)]
+struct DaeApiConfig {
+    native_enabled: Option<bool>,
+    native_listen: Option<String>,
+    native_secret: Option<String>,
+    clash_controller: Option<String>,
+    clash_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaeExpSection {
+    None,
+    NativeApi,
+    ClashApi,
+}
+
+fn extract_dae_api(content: &str) -> DaeApiConfig {
     let tokens = lex_dae(content);
     let mut depth: usize = 0;
     let mut in_experimental = false;
-    let mut in_clash_api = false;
-    let mut controller = None;
-    let mut secret = None;
+    let mut section = DaeExpSection::None;
+    let mut out = DaeApiConfig::default();
     let mut idx = 0;
 
     while idx < tokens.len() {
@@ -714,8 +753,8 @@ fn extract_dae_clash_api(content: &str) -> (Option<String>, Option<String>) {
                 idx += 1;
             }
             (DaeTok::RBrace, _) => {
-                if depth == 2 && in_clash_api {
-                    in_clash_api = false;
+                if depth == 2 && section != DaeExpSection::None {
+                    section = DaeExpSection::None;
                 } else if depth == 1 && in_experimental {
                     in_experimental = false;
                 }
@@ -734,25 +773,61 @@ fn extract_dae_clash_api(content: &str) -> (Option<String>, Option<String>) {
                     idx = brace_idx + 1;
                     continue;
                 }
-                if depth == 1 && in_experimental && key == "clash_api" && next_is_lbrace {
-                    in_clash_api = true;
-                    depth = 2;
-                    idx = brace_idx + 1;
-                    continue;
-                }
-                if depth == 2 && in_clash_api && (key == "external_controller" || key == "secret") {
-                    let mut val_idx = idx + 1;
-                    while matches!(tokens.get(val_idx), Some((DaeTok::Assign, _))) {
-                        val_idx += 1;
-                    }
-                    if let Some((DaeTok::Atom(_), val)) = tokens.get(val_idx) {
-                        if key == "external_controller" {
-                            controller = Some(val.clone());
-                        } else {
-                            secret = Some(val.clone());
-                        }
-                        idx = val_idx + 1;
+                if depth == 1 && in_experimental && next_is_lbrace {
+                    if key == "native_api" {
+                        section = DaeExpSection::NativeApi;
+                        depth = 2;
+                        idx = brace_idx + 1;
                         continue;
+                    }
+                    if key == "clash_api" {
+                        section = DaeExpSection::ClashApi;
+                        depth = 2;
+                        idx = brace_idx + 1;
+                        continue;
+                    }
+                }
+                if depth == 2 && section != DaeExpSection::None {
+                    let is_target_key = match section {
+                        DaeExpSection::NativeApi => {
+                            matches!(key.as_str(), "enabled" | "listen" | "secret")
+                        }
+                        DaeExpSection::ClashApi => {
+                            matches!(key.as_str(), "external_controller" | "secret")
+                        }
+                        DaeExpSection::None => false,
+                    };
+                    if is_target_key {
+                        let mut val_idx = idx + 1;
+                        while matches!(tokens.get(val_idx), Some((DaeTok::Assign, _))) {
+                            val_idx += 1;
+                        }
+                        if let Some((DaeTok::Atom(_), val)) = tokens.get(val_idx) {
+                            match (section, key.as_str()) {
+                                (DaeExpSection::NativeApi, "enabled") => {
+                                    if val.eq_ignore_ascii_case("true") {
+                                        out.native_enabled = Some(true);
+                                    } else if val.eq_ignore_ascii_case("false") {
+                                        out.native_enabled = Some(false);
+                                    }
+                                }
+                                (DaeExpSection::NativeApi, "listen") => {
+                                    out.native_listen = Some(val.clone());
+                                }
+                                (DaeExpSection::NativeApi, "secret") => {
+                                    out.native_secret = Some(val.clone());
+                                }
+                                (DaeExpSection::ClashApi, "external_controller") => {
+                                    out.clash_controller = Some(val.clone());
+                                }
+                                (DaeExpSection::ClashApi, "secret") => {
+                                    out.clash_secret = Some(val.clone());
+                                }
+                                _ => {}
+                            }
+                            idx = val_idx + 1;
+                            continue;
+                        }
                     }
                 }
                 idx += 1;
@@ -761,7 +836,7 @@ fn extract_dae_clash_api(content: &str) -> (Option<String>, Option<String>) {
         }
     }
 
-    (controller, secret)
+    out
 }
 
 fn sync_from_honk_dae(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
@@ -772,21 +847,58 @@ fn sync_from_honk_dae(cfg: &mut Config, presence: &ConfigPresence) -> Result<(),
     };
     let conf_path = Path::new(base_dir).join("config.dae");
     if !conf_path.exists() {
+        cfg.core.honk_api_kind = HonkApiKind::Native;
+        if !presence.api_port {
+            cfg.api.port = HonkApiKind::Native.default_port();
+        }
         return Ok(());
     }
 
     let content = std::fs::read_to_string(&conf_path)
         .map_err(|e| ConfigError::Validation(format!("{}: {}", conf_path.display(), e)))?;
 
-    let (controller, secret) = extract_dae_clash_api(&content);
-    apply_core_api_endpoint(
-        cfg,
-        presence,
-        controller.as_deref(),
-        None,
-        secret.as_deref(),
-        "config.dae",
-    )
+    let dae = extract_dae_api(&content);
+    let has_clash_controller = dae
+        .clash_controller
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let api_kind = if dae.native_enabled == Some(true) || !has_clash_controller {
+        HonkApiKind::Native
+    } else {
+        HonkApiKind::Clash
+    };
+
+    cfg.core.honk_api_kind = api_kind;
+    if !presence.api_port {
+        cfg.api.port = api_kind.default_port();
+    }
+
+    match api_kind {
+        HonkApiKind::Native => {
+            if dae.native_enabled != Some(false) {
+                apply_core_api_endpoint(
+                    cfg,
+                    presence,
+                    dae.native_listen.as_deref(),
+                    None,
+                    dae.native_secret.as_deref(),
+                    "config.dae",
+                )?;
+            }
+        }
+        HonkApiKind::Clash => {
+            apply_core_api_endpoint(
+                cfg,
+                presence,
+                dae.clash_controller.as_deref(),
+                None,
+                dae.clash_secret.as_deref(),
+                "config.dae",
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 impl Config {
@@ -840,6 +952,12 @@ impl Config {
         }
     }
 
+    /// Active control API dialect for `honk` (`Native` `/api/v1/*` or `Clash` REST).
+    #[allow(dead_code)]
+    pub fn honk_api_kind(&self) -> HonkApiKind {
+        self.core.honk_api_kind
+    }
+
     fn finalize_loaded(&mut self, presence: &ConfigPresence) -> Result<(), ConfigError> {
         apply_run_dir_defaults(self)?;
         if self.core.core_type == CoreType::Auto {
@@ -847,9 +965,6 @@ impl Config {
         }
         match self.resolved_core() {
             ResolvedCore::Honk => {
-                if !presence.api_port {
-                    self.api.port = DEFAULT_HONK_API_PORT;
-                }
                 sync_from_honk_dae(self, presence)?;
             }
             ResolvedCore::SingBox => {
@@ -949,6 +1064,10 @@ pub fn classify_reload(current: &Config, candidate: &Config) -> ReloadClassifica
     {
         changes |= ReloadChanges::CORE_RESTART;
         restart_fields.push("CORE_TYPE");
+    }
+    if current.core.honk_api_kind != candidate.core.honk_api_kind {
+        changes |= ReloadChanges::CORE_RESTART;
+        restart_fields.push("HONK_API_KIND");
     }
     if current.core.data_dir != candidate.core.data_dir {
         changes |= ReloadChanges::REQUIRES_RESTART;
