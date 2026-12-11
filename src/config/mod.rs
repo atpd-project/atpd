@@ -933,10 +933,31 @@ impl Config {
             &self.core.data_dir
         };
         let base = Path::new(base_dir);
-        let honk_bin = base.join("bin").join("honk-core").exists();
-        let sb_bin = base.join("bin").join("sing-box").exists();
-        let dae_conf = base.join("config.dae").exists();
-        let sb_conf = base.join("config.json").exists();
+        // CORE_BIN/CORE_CONFIG overrides replace the data_dir probes; they are judged by name.
+        let (honk_bin, sb_bin) = if self.core.core_bin.is_empty() {
+            (
+                base.join("bin").join("honk-core").exists(),
+                base.join("bin").join("sing-box").exists(),
+            )
+        } else {
+            let name = Path::new(&self.core.core_bin)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            (name.contains("honk"), name.contains("sing-box"))
+        };
+        let (dae_conf, sb_conf) = if self.core.core_config.is_empty() {
+            (
+                base.join("config.dae").exists(),
+                base.join("config.json").exists(),
+            )
+        } else {
+            let ext = Path::new(&self.core.core_config).extension();
+            (
+                ext.is_some_and(|e| e.eq_ignore_ascii_case("dae")),
+                ext.is_some_and(|e| e.eq_ignore_ascii_case("json")),
+            )
+        };
 
         if (honk_bin && (dae_conf || !sb_bin)) || (dae_conf && !sb_bin && !sb_conf) {
             ResolvedCore::Honk

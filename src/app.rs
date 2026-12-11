@@ -801,7 +801,8 @@ impl App {
         self.ipc.cleanup(&mut self.reactor);
 
         let _ = self.context.runtime_state_transition(RuntimeState::Stopped);
-        if self.config.core.ksu_prop_sync {
+        // Also reset when sync was hot-disabled after writing, so the prop never shows a dead daemon as running.
+        if self.config.core.ksu_prop_sync || self.ksu_prop.last_write.is_some() {
             self.ksu_prop.sync_stopped(self.supervisor.core);
         }
 
