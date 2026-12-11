@@ -151,18 +151,21 @@ if atpd_is_alive; then
     set_core_type "$TARGET_CORE" || fail "failed writing $ATP_CONF"
 
     echo "Live-switching via atpd reload..."
-    if ! "$ATPD" -c "$ATP_CONF" reload || ! wait_for_active_core "$TARGET_CORE"; then
-        echo "ERROR: live switch to $TARGET_CORE failed; rolling back $ATP_CONF to $CURRENT_CORE..." >&2
-        set_core_type "$CURRENT_CORE" || true
-        "$ATPD" -c "$ATP_CONF" reload >/dev/null 2>&1 || true
+    if ! "$ATPD" -c "$ATP_CONF" reload; then
+        echo "ERROR: atpd reload failed (auto-rollback disabled; $ATP_CONF kept at CORE_TYPE=\"$TARGET_CORE\")" >&2
+        "$ATPD" -c "$ATP_CONF" -n status || true
+        exit 1
+    fi
+    if ! wait_for_active_core "$TARGET_CORE"; then
+        echo "ERROR: timed out waiting for $TARGET_CORE to report healthy (auto-rollback disabled; $ATP_CONF kept at CORE_TYPE=\"$TARGET_CORE\")" >&2
+        "$ATPD" -c "$ATP_CONF" -n status || true
         exit 1
     fi
 else
     echo "atpd is not running; starting $TARGET_CORE..."
     set_core_type "$TARGET_CORE" || fail "failed writing $ATP_CONF"
     if ! "$SVC" start; then
-        echo "ERROR: $TARGET_CORE failed to start; rolling back $ATP_CONF to $CURRENT_CORE..." >&2
-        set_core_type "$CURRENT_CORE" || true
+        echo "ERROR: $TARGET_CORE failed to start (auto-rollback disabled; $ATP_CONF kept at CORE_TYPE=\"$TARGET_CORE\")" >&2
         exit 1
     fi
 fi
