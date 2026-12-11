@@ -454,17 +454,6 @@ fn guard_from_config_file(conf_path: &str) -> io::Result<Option<Ipv6LeakGuard>> 
     Ok(guard)
 }
 
-/// Reads sing-box config file and applies IPv6 leak guard.
-/// On read/parse errors the existing rules are left untouched.
-pub fn apply_ipv6_leak_guard_from_config_file(conf_path: &str) -> io::Result<()> {
-    let guard = guard_from_config_file(conf_path)?;
-    crate::log_info!(
-        "IPv6 leak guard: applying rules (active={})",
-        guard.is_some()
-    );
-    apply_ipv6_leak_guard(guard.as_ref())
-}
-
 /// Default IPv6 WebRTC leak guard for `honk` eBPF datapath.
 ///
 /// Blocks public IPv6 default-route socket probes from Android apps (`uid >= 10000`)
@@ -513,11 +502,6 @@ pub fn apply_ipv6_leak_guard_for_core(
 /// Re-applies the guard only if its rules or lo address were flushed (e.g. by
 /// netd); the rule multicast groups are not subscribed to, so this runs from the
 /// netlink debounce. Rate-limited because it forks a shell on the reactor thread.
-pub fn reconcile_ipv6_leak_guard(conf_path: &str) -> io::Result<()> {
-    reconcile_ipv6_leak_guard_for_core(crate::config::ResolvedCore::SingBox, conf_path)
-}
-
-/// Reconciles IPv6 leak guard for the active core (`sing-box` or `honk`).
 pub fn reconcile_ipv6_leak_guard_for_core(
     core: crate::config::ResolvedCore,
     conf_path: &str,
