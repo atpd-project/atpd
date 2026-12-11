@@ -548,6 +548,7 @@ mod tests {
             state: crate::supervisor::ServiceState::Running,
             healthy: true,
             start_time: 100,
+            last_error: None,
         };
         let api = crate::nativeapi::ApiSnapshot {
             valid: true,
@@ -615,6 +616,7 @@ mod tests {
             state: crate::supervisor::ServiceState::Stopped,
             healthy: false,
             start_time: 0,
+            last_error: None,
         };
         let api = crate::nativeapi::ApiSnapshot::default();
         let vpn = crate::context::VpnSnapshot {
