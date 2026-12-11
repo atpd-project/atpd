@@ -162,6 +162,7 @@ fn parse_key_value(spec: &ConfigKeySpec, k: &str, v: &str, cfg: &mut Config) -> 
                 "LOG_TIMESTAMP" => cfg.core.log_timestamp = b,
                 "UI_EMOJI_ENABLED" => cfg.core.ui_emoji_enabled = b,
                 "VPN_AUTO_CLASH_MODE" | "VPN_AUTO_MODE" => cfg.interface.vpn_auto_mode = b,
+                "KSU_PROP_SYNC" => cfg.core.ksu_prop_sync = b,
                 _ => return Err(()),
             }
             Ok(())
@@ -218,6 +219,24 @@ fn parse_key_value(spec: &ConfigKeySpec, k: &str, v: &str, cfg: &mut Config) -> 
                         return Err(());
                     }
                     cfg.core.log_file = v.to_string();
+                }
+                "CORE_BIN" => {
+                    if v.len() >= 4096 {
+                        return Err(());
+                    }
+                    cfg.core.core_bin = v.to_string();
+                }
+                "CORE_CONFIG" => {
+                    if v.len() >= 4096 {
+                        return Err(());
+                    }
+                    cfg.core.core_config = v.to_string();
+                }
+                "CORE_LOG_FILE" => {
+                    if v.len() >= 4096 {
+                        return Err(());
+                    }
+                    cfg.core.core_log_file = v.to_string();
                 }
                 "TCP_CONGESTION" => {
                     let trimmed = v.trim();

@@ -114,6 +114,30 @@ pub const CONFIG_SCHEMA: &[ConfigKeySpec] = &[
         allow_empty: false,
     },
     ConfigKeySpec {
+        name: "CORE_BIN",
+        value_type: ConfigValueType::String,
+        canonical_name: "CORE_BIN",
+        allow_empty: true,
+    },
+    ConfigKeySpec {
+        name: "CORE_CONFIG",
+        value_type: ConfigValueType::String,
+        canonical_name: "CORE_CONFIG",
+        allow_empty: true,
+    },
+    ConfigKeySpec {
+        name: "CORE_LOG_FILE",
+        value_type: ConfigValueType::String,
+        canonical_name: "CORE_LOG_FILE",
+        allow_empty: true,
+    },
+    ConfigKeySpec {
+        name: "KSU_PROP_SYNC",
+        value_type: ConfigValueType::Bool,
+        canonical_name: "KSU_PROP_SYNC",
+        allow_empty: false,
+    },
+    ConfigKeySpec {
         name: "SERVICE_START_TIMEOUT",
         value_type: ConfigValueType::Int,
         canonical_name: "SERVICE_START_TIMEOUT",
@@ -272,6 +296,23 @@ pub fn config_validate_values(cfg: &Config) -> Result<(), ConfigError> {
             "start_timeout_sec {} out of range [1, 3600]",
             cfg.service.start_timeout_sec
         )));
+    }
+
+    for (field, val) in [
+        ("CORE_BIN", &cfg.core.core_bin),
+        ("CORE_CONFIG", &cfg.core.core_config),
+        ("CORE_LOG_FILE", &cfg.core.core_log_file),
+    ] {
+        if !val.is_empty()
+            && (!val.starts_with('/')
+                || val.contains("..")
+                || val.bytes().any(|b| b.is_ascii_control()))
+        {
+            return Err(ConfigError::Validation(format!(
+                "invalid {} path: must be a clean absolute path",
+                field
+            )));
+        }
     }
 
     if !(1..=3600).contains(&cfg.service.stop_timeout_sec) {

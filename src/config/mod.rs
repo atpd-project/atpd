@@ -128,6 +128,10 @@ pub struct CoreConfig {
     pub core_group: String,
     pub pid_file: String,
     pub log_file: String,
+    pub core_bin: String,
+    pub core_config: String,
+    pub core_log_file: String,
+    pub ksu_prop_sync: bool,
     pub tcp_congestion: String,
     pub ipc_allowed_uid: Option<u32>,
 }
@@ -378,6 +382,10 @@ impl Default for Config {
                 core_group: get_default_group(),
                 pid_file: ATP_PID_FILE.to_string(),
                 log_file: ATP_LOG_FILE.to_string(),
+                core_bin: String::new(),
+                core_config: String::new(),
+                core_log_file: String::new(),
+                ksu_prop_sync: true,
                 tcp_congestion: "auto".to_string(),
                 ipc_allowed_uid: None,
             },
@@ -522,8 +530,8 @@ fn apply_core_api_endpoint(
         }
     }
 
-    if let Some(sec) = secret {
-        if !sec.is_empty() && !presence.api_secret {
+    if !presence.api_secret {
+        if let Some(sec) = secret {
             if sec.len() >= 128 {
                 return Err(ConfigError::Validation(format!(
                     "secret too long in {}",
@@ -531,6 +539,8 @@ fn apply_core_api_endpoint(
                 )));
             }
             cfg.api.secret = sec.to_string();
+        } else {
+            cfg.api.secret.clear();
         }
     }
 
@@ -538,7 +548,11 @@ fn apply_core_api_endpoint(
 }
 
 fn sync_from_singbox_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
-    let conf_path = Path::new(&cfg.core.data_dir).join("config.json");
+    let conf_path = if !cfg.core.core_config.is_empty() {
+        std::path::PathBuf::from(&cfg.core.core_config)
+    } else {
+        Path::new(&cfg.core.data_dir).join("config.json")
+    };
     if !conf_path.exists() {
         return Ok(());
     }
@@ -842,12 +856,16 @@ fn extract_dae_api(content: &str) -> DaeApiConfig {
 }
 
 fn sync_from_honk_dae(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
-    let base_dir = if cfg.core.data_dir.is_empty() {
-        "."
+    let conf_path = if !cfg.core.core_config.is_empty() {
+        std::path::PathBuf::from(&cfg.core.core_config)
     } else {
-        &cfg.core.data_dir
+        let base_dir = if cfg.core.data_dir.is_empty() {
+            "."
+        } else {
+            &cfg.core.data_dir
+        };
+        Path::new(base_dir).join("config.dae")
     };
-    let conf_path = Path::new(base_dir).join("config.dae");
     if !conf_path.exists() {
         cfg.core.honk_api_kind = HonkApiKind::Native;
         if !presence.api_port {
@@ -1085,6 +1103,21 @@ pub fn classify_reload(current: &Config, candidate: &Config) -> ReloadClassifica
     if current.core.log_file != candidate.core.log_file {
         changes |= ReloadChanges::REQUIRES_RESTART;
         restart_fields.push("LOG_FILE");
+    }
+    if current.core.core_bin != candidate.core.core_bin {
+        changes |= ReloadChanges::REQUIRES_RESTART;
+        restart_fields.push("CORE_BIN");
+    }
+    if current.core.core_config != candidate.core.core_config {
+        changes |= ReloadChanges::REQUIRES_RESTART;
+        restart_fields.push("CORE_CONFIG");
+    }
+    if current.core.core_log_file != candidate.core.core_log_file {
+        changes |= ReloadChanges::REQUIRES_RESTART;
+        restart_fields.push("CORE_LOG_FILE");
+    }
+    if current.core.ksu_prop_sync != candidate.core.ksu_prop_sync {
+        changes |= ReloadChanges::HOT;
     }
     if current.core.ipc_allowed_uid != candidate.core.ipc_allowed_uid {
         changes |= ReloadChanges::REQUIRES_RESTART;

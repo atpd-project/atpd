@@ -530,7 +530,7 @@ impl App {
     }
 
     fn sync_ksu_prop(&mut self, force: bool) {
-        if !self.ksu_prop.is_present() {
+        if !self.config.core.ksu_prop_sync || !self.ksu_prop.is_present() {
             return;
         }
         let snap = crate::status::collect(
@@ -588,6 +588,9 @@ impl App {
                                         let _ = self
                                             .context
                                             .runtime_state_transition(RuntimeState::Stopping);
+                                    }
+                                    IpcRequest::Reload => {
+                                        self.process_config_reload();
                                     }
                                 }
                             }
@@ -779,7 +782,9 @@ impl App {
         self.netlink.close(&mut self.reactor);
 
         let _ = self.context.runtime_state_transition(RuntimeState::Stopped);
-        self.ksu_prop.sync_stopped(self.supervisor.core);
+        if self.config.core.ksu_prop_sync {
+            self.ksu_prop.sync_stopped(self.supervisor.core);
+        }
 
         if let Some(fd) = self.pid_fd.take() {
             drop(fd);

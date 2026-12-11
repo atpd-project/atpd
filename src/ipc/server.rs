@@ -28,6 +28,7 @@ pub const UDS_IDLE_SCAN_MS: u64 = 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcRequest {
     Shutdown,
+    Reload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +46,7 @@ struct UdsClient {
     output: Vec<u8>,
     output_off: usize,
     last_activity_ms: u64,
-    stop_after_write: bool,
+    post_write_request: Option<IpcRequest>,
 }
 
 pub struct IpcServer {
@@ -248,7 +249,10 @@ impl IpcServer {
             Self::queue_response(client, text.as_bytes());
         } else if trimmed == "stop" {
             Self::queue_response(client, b"Stopping ATPd...\n");
-            client.stop_after_write = true;
+            client.post_write_request = Some(IpcRequest::Shutdown);
+        } else if trimmed == "reload" {
+            Self::queue_response(client, b"Reloading ATPd configuration...\n");
+            client.post_write_request = Some(IpcRequest::Reload);
         } else if trimmed == "ping" {
             Self::queue_response(client, b"pong\n");
         } else if trimmed == "version" {
@@ -336,7 +340,7 @@ impl IpcServer {
                     output: Vec::new(),
                     output_off: 0,
                     last_activity_ms: now,
-                    stop_after_write: false,
+                    post_write_request: None,
                 });
             }
             return requests;
@@ -354,8 +358,8 @@ impl IpcServer {
             if client.state == ClientState::Writing {
                 match Self::flush_client(client, r, now) {
                     Ok(true) => {
-                        if client.stop_after_write {
-                            requests.push(IpcRequest::Shutdown);
+                        if let Some(req) = client.post_write_request.take() {
+                            requests.push(req);
                         }
                         should_close = true;
                     }
@@ -412,8 +416,8 @@ impl IpcServer {
                     if client.state == ClientState::Writing {
                         match Self::flush_client(client, r, now) {
                             Ok(true) => {
-                                if client.stop_after_write {
-                                    requests.push(IpcRequest::Shutdown);
+                                if let Some(req) = client.post_write_request.take() {
+                                    requests.push(req);
                                 }
                                 should_close = true;
                             }

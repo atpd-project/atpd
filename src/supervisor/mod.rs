@@ -131,9 +131,21 @@ impl Supervisor {
         let core = cfg.resolved_core();
         let spec = core.spec();
         let work_dir = base_dir.to_string();
-        let bin_path = format!("{}/bin/{}", base_dir, spec.bin_name);
-        let conf_path = format!("{}/{}", base_dir, spec.conf_name);
-        let log_path = format!("{}/{}", base_dir, spec.log_name);
+        let bin_path = if !cfg.core.core_bin.is_empty() {
+            cfg.core.core_bin.clone()
+        } else {
+            format!("{}/bin/{}", base_dir, spec.bin_name)
+        };
+        let conf_path = if !cfg.core.core_config.is_empty() {
+            cfg.core.core_config.clone()
+        } else {
+            format!("{}/{}", base_dir, spec.conf_name)
+        };
+        let log_path = if !cfg.core.core_log_file.is_empty() {
+            cfg.core.core_log_file.clone()
+        } else {
+            format!("{}/{}", base_dir, spec.log_name)
+        };
 
         let run_dir = if cfg.core.run_dir.is_empty() {
             crate::config::ATP_RUN_DIR
