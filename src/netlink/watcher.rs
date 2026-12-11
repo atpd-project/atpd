@@ -535,6 +535,9 @@ impl NetlinkWatcher {
 
     /// Closes and unregisters sockets and timers from the reactor.
     pub fn close(&mut self, r: &mut Reactor) {
+        let _ = self
+            .bypass
+            .sync(false, self.sync_fd.as_ref().map(|f| f.as_raw_fd()));
         if let Some(id) = self.debounce_timer.take() {
             r.cancel_timer(id);
         }

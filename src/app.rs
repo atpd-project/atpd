@@ -792,13 +792,13 @@ impl App {
     /// Teardown components in exact reverse order matching `src/main.c` lines 523-543.
     pub fn teardown(&mut self) {
         crate::log_info!("Reactor exited, cleaning up...");
-        self.ipc.cleanup(&mut self.reactor);
         let _ = self.supervisor.stop(&mut self.reactor);
         if self.supervisor.core == ResolvedCore::SingBox {
             let _ = crate::netlink::leak_guard::cleanup_ipv6_leak_guard();
         }
         self.api.shutdown();
         self.netlink.close(&mut self.reactor);
+        self.ipc.cleanup(&mut self.reactor);
 
         let _ = self.context.runtime_state_transition(RuntimeState::Stopped);
         if self.config.core.ksu_prop_sync {

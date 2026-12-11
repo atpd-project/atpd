@@ -436,13 +436,7 @@ fn main() {
 
     let exit_code = match opts.command {
         Command::Start => do_start(&opts, &config, &resolved_config_path),
-        Command::Stop => {
-            if do_stop(&opts, &config) == 0 {
-                0
-            } else {
-                1
-            }
-        }
+        Command::Stop => do_stop(&opts, &config),
         Command::Restart => do_restart(&opts, &config, &resolved_config_path),
         Command::Status => do_status(&opts, &config),
         Command::Reload => do_reload(&opts, &config),

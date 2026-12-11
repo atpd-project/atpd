@@ -39,14 +39,10 @@ impl Default for NativeApiSnapshot {
 impl NativeApiSnapshot {
     pub fn from_api_snapshot(snap: &crate::nativeapi::ApiSnapshot) -> Self {
         let mut version = [0u8; 128];
-        let vbytes = snap.version.as_bytes();
-        let vlen = vbytes.len().min(127);
-        version[..vlen].copy_from_slice(&vbytes[..vlen]);
+        copy_truncated(&mut version, &snap.version);
 
         let mut clash_mode = [0u8; 64];
-        let cbytes = snap.clash_mode.as_bytes();
-        let clen = cbytes.len().min(63);
-        clash_mode[..clen].copy_from_slice(&cbytes[..clen]);
+        copy_truncated(&mut clash_mode, &snap.clash_mode);
 
         Self {
             valid: snap.valid,
