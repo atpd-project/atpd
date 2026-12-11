@@ -22,6 +22,7 @@ use crate::supervisor::{ServiceState, Supervisor};
 pub const TOKEN_ROUTE: u64 = 1;
 pub const TOKEN_XFRM: u64 = 2;
 pub const TOKEN_IPC_LISTEN: u64 = 3;
+pub const TOKEN_IPC_TCP_LISTEN: u64 = 4;
 pub const TOKEN_IPC_CLIENT_BASE: u64 = 100;
 
 #[repr(C)]
@@ -321,13 +322,32 @@ impl App {
             .core
             .ipc_allowed_uid
             .unwrap_or_else(|| rustix::process::geteuid().as_raw());
-        let ipc = IpcServer::new(
+        let mut ipc = IpcServer::new(
             &socket_path,
             allowed_uid,
             TOKEN_IPC_LISTEN,
             TOKEN_IPC_CLIENT_BASE,
             &mut reactor,
         )?;
+        if config.core.ipc_tcp_port > 0 && !config.core.ipc_secret.is_empty() {
+            match ipc.enable_tcp(
+                config.core.ipc_tcp_port,
+                &config.core.ipc_secret,
+                TOKEN_IPC_TCP_LISTEN,
+                &mut reactor,
+            ) {
+                Ok(port) => {
+                    crate::log_info!("IPC loopback TCP control listening on 127.0.0.1:{}", port);
+                }
+                Err(e) => {
+                    crate::log_warn!(
+                        "IPC loopback TCP control on 127.0.0.1:{} unavailable (using UDS only): {}",
+                        config.core.ipc_tcp_port,
+                        e
+                    );
+                }
+            }
+        }
 
         Ok(Self {
             config,
@@ -571,8 +591,7 @@ impl App {
                             for change in changes {
                                 self.api.on_vpn_change(change);
                             }
-                        } else if token == self.ipc.listen_token() || token >= TOKEN_IPC_CLIENT_BASE
-                        {
+                        } else if self.ipc.handles_token(token) {
                             let requests = self.ipc.handle_io(&mut self.reactor, token, &|| {
                                 crate::status::collect(
                                     &self.config,

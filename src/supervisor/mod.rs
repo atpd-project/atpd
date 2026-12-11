@@ -40,12 +40,13 @@ pub enum ServiceState {
     Stopping = 4,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSnapshot {
     pub child_pid: Option<i32>,
     pub state: ServiceState,
     pub healthy: bool,
     pub start_time: u64,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -118,6 +119,7 @@ pub struct Supervisor {
     pub last_health_check: u64,
     pub start_time: u64,
     pub start_time_ms: u64,
+    pub last_error: Option<String>,
 }
 
 impl Supervisor {
@@ -225,6 +227,7 @@ impl Supervisor {
             last_health_check: 0,
             start_time: 0,
             start_time_ms: 0,
+            last_error: None,
         })
     }
 
@@ -462,6 +465,7 @@ impl Supervisor {
             state: self.state,
             healthy,
             start_time: self.start_time,
+            last_error: self.last_error.clone(),
         }
     }
 
@@ -481,12 +485,24 @@ impl Supervisor {
                                     self.core.display_name(),
                                     code
                                 );
+                                if code != 0 {
+                                    self.last_error = Some(format!(
+                                        "{} exited with code {}",
+                                        self.core.display_name(),
+                                        code
+                                    ));
+                                }
                             } else if let Some(sig) = status.terminating_signal() {
                                 crate::log_warn!(
                                     "Service: {} killed by signal {}",
                                     self.core.display_name(),
                                     sig
                                 );
+                                self.last_error = Some(format!(
+                                    "{} killed by signal {}",
+                                    self.core.display_name(),
+                                    sig
+                                ));
                             }
                         }
                         break;
@@ -597,6 +613,7 @@ impl Supervisor {
                             self.state = ServiceState::Running;
                             self.fail_count = 0;
                             self.running_healthy = true;
+                            self.last_error = None;
                             self.last_health_check = health::system_now_sec();
                             self.backoff.reset();
                             self.breaker.record_success();
@@ -612,6 +629,12 @@ impl Supervisor {
                     }
                 } else {
                     crate::log_warn!("Service: process died during startup");
+                    if self.last_error.is_none() {
+                        self.last_error = Some(format!(
+                            "{} exited during startup",
+                            self.core.display_name()
+                        ));
+                    }
                     self.record_failure(r);
                 }
             }

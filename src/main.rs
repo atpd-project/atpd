@@ -287,6 +287,7 @@ fn do_status(opts: &CliOptions, config: &Config) -> i32 {
         state: crate::supervisor::ServiceState::Stopped,
         healthy: false,
         start_time: 0,
+        last_error: None,
     };
     let api_snap = crate::nativeapi::ApiSnapshot::default();
     let vpn_snap = crate::context::VpnSnapshot {

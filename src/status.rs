@@ -115,6 +115,7 @@ pub struct StatusSnapshot {
     pub vpn_rx_bytes: u64,
     pub vpn_tx_bytes: u64,
     pub cpu_temperature_c: i32,
+    pub last_error: Option<String>,
 }
 
 impl Default for StatusSnapshot {
@@ -159,6 +160,7 @@ impl Default for StatusSnapshot {
             vpn_rx_bytes: 0,
             vpn_tx_bytes: 0,
             cpu_temperature_c: -1,
+            last_error: None,
         }
     }
 }
@@ -503,6 +505,7 @@ pub fn collect(
 
     out.singbox_pid = supervisor.child_pid.unwrap_or(-1);
     out.singbox_state = supervisor.state;
+    out.last_error = supervisor.last_error.clone();
     out.singbox_healthy = supervisor.healthy;
     out.native_api = NativeApiSnapshot::from_api_snapshot(api);
 

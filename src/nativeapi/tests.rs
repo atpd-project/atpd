@@ -42,6 +42,8 @@ fn default_test_config(port: u16) -> Config {
             ksu_prop_sync: true,
             tcp_congestion: String::new(),
             ipc_allowed_uid: None,
+            ipc_tcp_port: 0,
+            ipc_secret: String::new(),
         },
         interface: InterfaceConfig {
             vpn_auto_mode: true,

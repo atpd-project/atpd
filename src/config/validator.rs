@@ -96,6 +96,18 @@ pub const CONFIG_SCHEMA: &[ConfigKeySpec] = &[
         allow_empty: false,
     },
     ConfigKeySpec {
+        name: "IPC_TCP_PORT",
+        value_type: ConfigValueType::Int,
+        canonical_name: "IPC_TCP_PORT",
+        allow_empty: false,
+    },
+    ConfigKeySpec {
+        name: "IPC_SECRET",
+        value_type: ConfigValueType::String,
+        canonical_name: "IPC_SECRET",
+        allow_empty: true,
+    },
+    ConfigKeySpec {
         name: "UI_EMOJI_ENABLED",
         value_type: ConfigValueType::Bool,
         canonical_name: "UI_EMOJI_ENABLED",

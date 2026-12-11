@@ -145,6 +145,12 @@ fn parse_key_value(spec: &ConfigKeySpec, k: &str, v: &str, cfg: &mut Config) -> 
                     }
                     cfg.core.ipc_allowed_uid = Some(value as u32);
                 }
+                "IPC_TCP_PORT" => {
+                    if !(0..=65535).contains(&value) {
+                        return Err(());
+                    }
+                    cfg.core.ipc_tcp_port = value as u16;
+                }
                 _ => return Err(()),
             }
             Ok(())
@@ -174,6 +180,12 @@ fn parse_key_value(spec: &ConfigKeySpec, k: &str, v: &str, cfg: &mut Config) -> 
                         return Err(());
                     }
                     cfg.api.secret = v.to_string();
+                }
+                "IPC_SECRET" => {
+                    if v.len() >= 128 || v.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
+                        return Err(());
+                    }
+                    cfg.core.ipc_secret = v.to_string();
                 }
                 "API_HOST" => {
                     if v.len() >= 64 {

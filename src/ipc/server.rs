@@ -5,6 +5,7 @@
 //! idle client timeout pruning, and command responses.
 
 use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
@@ -37,8 +38,40 @@ enum ClientState {
     Writing,
 }
 
+enum ClientStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl ClientStream {
+    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        match self {
+            ClientStream::Unix(s) => s.as_raw_fd(),
+            ClientStream::Tcp(s) => s.as_raw_fd(),
+        }
+    }
+
+    fn is_tcp(&self) -> bool {
+        matches!(self, ClientStream::Tcp(_))
+    }
+
+    fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            ClientStream::Unix(s) => s.read(buf),
+            ClientStream::Tcp(s) => s.read(buf),
+        }
+    }
+
+    fn send_bytes(&self, data: &[u8]) -> Result<usize, Errno> {
+        match self {
+            ClientStream::Unix(s) => rustix::net::send(s, data, rustix::net::SendFlags::NOSIGNAL),
+            ClientStream::Tcp(s) => rustix::net::send(s, data, rustix::net::SendFlags::NOSIGNAL),
+        }
+    }
+}
+
 struct UdsClient {
-    stream: UnixStream,
+    stream: ClientStream,
     token: u64,
     state: ClientState,
     input: [u8; UDS_BUFFER_SIZE],
@@ -51,6 +84,9 @@ struct UdsClient {
 
 pub struct IpcServer {
     listener: Option<UnixListener>,
+    tcp_listener: Option<TcpListener>,
+    tcp_listen_token: Option<u64>,
+    ipc_secret: Option<String>,
     path: PathBuf,
     allowed_uid: u32,
     listen_token: u64,
@@ -59,6 +95,17 @@ pub struct IpcServer {
     idle_timer_id: Option<TimerId>,
     idle_timeout_ms: u64,
     clients: Vec<UdsClient>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn check_client_uid(stream: &UnixStream, allowed_uid: u32) -> bool {
@@ -140,6 +187,9 @@ impl IpcServer {
 
         Ok(Self {
             listener: Some(listener),
+            tcp_listener: None,
+            tcp_listen_token: None,
+            ipc_secret: None,
             path,
             allowed_uid,
             listen_token,
@@ -150,8 +200,34 @@ impl IpcServer {
             clients: Vec::new(),
         })
     }
-    pub fn listen_token(&self) -> u64 {
-        self.listen_token
+
+    pub fn enable_tcp(
+        &mut self,
+        port: u16,
+        secret: &str,
+        listen_token: u64,
+        reactor: &mut Reactor,
+    ) -> io::Result<u16> {
+        if secret.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC secret is required to enable loopback TCP control",
+            ));
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+        let bound_port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        reactor.add_fd(listener.as_raw_fd(), READ | EDGE, listen_token)?;
+        self.tcp_listener = Some(listener);
+        self.tcp_listen_token = Some(listen_token);
+        self.ipc_secret = Some(secret.to_string());
+        Ok(bound_port)
+    }
+
+    pub fn handles_token(&self, token: u64) -> bool {
+        token == self.listen_token
+            || self.tcp_listen_token == Some(token)
+            || token >= self.client_token_base
     }
 
     fn allocate_client_token(&mut self) -> u64 {
@@ -197,6 +273,7 @@ impl IpcServer {
     fn process_command(
         client: &mut UdsClient,
         cmd_bytes: &[u8],
+        ipc_secret: Option<&str>,
         status: &dyn Fn() -> StatusSnapshot,
         stats: crate::reactor::ReactorStats,
     ) {
@@ -217,6 +294,31 @@ impl IpcServer {
         };
 
         let trimmed = cmd_str.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        let trimmed = if client.stream.is_tcp() {
+            let Some(expected) = ipc_secret.filter(|s| !s.is_empty()) else {
+                Self::queue_response(client, b"ERROR: unauthorized\n");
+                return;
+            };
+            let Some(rest) = trimmed.strip_prefix("auth ") else {
+                Self::queue_response(client, b"ERROR: unauthorized\n");
+                return;
+            };
+            let Some((provided, cmd)) = rest.split_once(' ') else {
+                Self::queue_response(client, b"ERROR: unauthorized\n");
+                return;
+            };
+            if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                Self::queue_response(client, b"ERROR: unauthorized\n");
+                return;
+            }
+            cmd.trim()
+        } else {
+            trimmed
+        };
         if trimmed.is_empty() {
             return;
         }
@@ -282,7 +384,7 @@ impl IpcServer {
     fn flush_client(client: &mut UdsClient, r: &mut Reactor, now: u64) -> Result<bool, ()> {
         while client.output_off < client.output.len() {
             let to_send = &client.output[client.output_off..];
-            match rustix::net::send(&client.stream, to_send, rustix::net::SendFlags::NOSIGNAL) {
+            match client.stream.send_bytes(to_send) {
                 Ok(n) if n > 0 => {
                     client.output_off += n;
                     client.last_activity_ms = now;
@@ -332,7 +434,42 @@ impl IpcServer {
                 }
 
                 self.clients.push(UdsClient {
-                    stream,
+                    stream: ClientStream::Unix(stream),
+                    token: client_token,
+                    state: ClientState::Reading,
+                    input: [0; UDS_BUFFER_SIZE],
+                    input_len: 0,
+                    output: Vec::new(),
+                    output_off: 0,
+                    last_activity_ms: now,
+                    post_write_request: None,
+                });
+            }
+            return requests;
+        }
+
+        if self.tcp_listen_token == Some(token) {
+            while let Some(accepted) = self.tcp_listener.as_ref().map(|l| l.accept()) {
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+
+                if self.clients.len() >= UDS_MAX_CLIENTS || stream.set_nonblocking(true).is_err() {
+                    continue;
+                }
+                let _ = stream.set_nodelay(true);
+
+                let client_token = self.allocate_client_token();
+                if r.add_fd(stream.as_raw_fd(), READ | EDGE, client_token)
+                    .is_err()
+                {
+                    continue;
+                }
+
+                self.clients.push(UdsClient {
+                    stream: ClientStream::Tcp(stream),
                     token: client_token,
                     state: ClientState::Reading,
                     input: [0; UDS_BUFFER_SIZE],
@@ -379,7 +516,10 @@ impl IpcServer {
                     }
 
                     let end = client.input_len + space;
-                    match client.stream.read(&mut client.input[client.input_len..end]) {
+                    match client
+                        .stream
+                        .read_bytes(&mut client.input[client.input_len..end])
+                    {
                         Ok(0) => {
                             if !client.input[..client.input_len].contains(&b'\n') {
                                 should_close = true;
@@ -408,7 +548,13 @@ impl IpcServer {
                         .position(|&b| b == b'\n')
                     {
                         let cmd = client.input[..pos].to_vec();
-                        Self::process_command(client, &cmd, status, r.stats());
+                        Self::process_command(
+                            client,
+                            &cmd,
+                            self.ipc_secret.as_deref(),
+                            status,
+                            r.stats(),
+                        );
                         client.state = ClientState::Writing;
                         let _ = r.modify_fd(client.stream.as_raw_fd(), WRITE | EDGE);
                     }
@@ -436,7 +582,7 @@ impl IpcServer {
             let _ = r.remove_fd(client.stream.as_raw_fd());
             // Drain unread bytes so kernel sends FIN rather than RST on close
             let mut drain_buf = [0u8; 4096];
-            while matches!(client.stream.read(&mut drain_buf), Ok(n) if n > 0) {}
+            while matches!(client.stream.read_bytes(&mut drain_buf), Ok(n) if n > 0) {}
         }
 
         requests
@@ -450,6 +596,9 @@ impl IpcServer {
             let _ = r.remove_fd(client.stream.as_raw_fd());
         }
         if let Some(listener) = self.listener.take() {
+            let _ = r.remove_fd(listener.as_raw_fd());
+        }
+        if let Some(listener) = self.tcp_listener.take() {
             let _ = r.remove_fd(listener.as_raw_fd());
         }
         let _ = std::fs::remove_file(&self.path);
@@ -713,6 +862,68 @@ mod tests {
         );
 
         drop(silent);
+        server.cleanup(&mut reactor);
+    }
+
+    #[test]
+    fn test_ipc_tcp_auth_success_and_reject() {
+        let mut reactor = Reactor::new().unwrap();
+        let sock_path = test_sock_path();
+        let allowed_uid = rustix::process::geteuid().as_raw();
+        let mut server = IpcServer::new(&sock_path, allowed_uid, 10, 100, &mut reactor).unwrap();
+        let port = server
+            .enable_tcp(0, "test-secret-123", 11, &mut reactor)
+            .unwrap();
+        let dummy_status = StatusSnapshot::default;
+
+        let run_req = |cmd: &'static str,
+                       reactor: &mut Reactor,
+                       server: &mut IpcServer|
+         -> (String, Vec<IpcRequest>) {
+            let client_thread = std::thread::spawn(move || {
+                let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream.write_all(cmd.as_bytes()).unwrap();
+                let mut out = String::new();
+                stream.read_to_string(&mut out).unwrap();
+                out
+            });
+            let mut reqs = Vec::new();
+            let mut events = Vec::new();
+            for _ in 0..20 {
+                events.clear();
+                let t = reactor.add_timer(100, 0);
+                if reactor.wait(&mut events).is_err() {
+                    break;
+                }
+                reactor.cancel_timer(t);
+                for ev in &events {
+                    if let Event::Io { token, .. } = *ev {
+                        reqs.extend(server.handle_io(reactor, token, &dummy_status));
+                    }
+                }
+                if client_thread.is_finished() {
+                    break;
+                }
+            }
+            (client_thread.join().unwrap(), reqs)
+        };
+
+        let (resp, _) = run_req("ping\n", &mut reactor, &mut server);
+        assert_eq!(resp, "ERROR: unauthorized\n");
+
+        let (resp, _) = run_req("auth wrong-secret ping\n", &mut reactor, &mut server);
+        assert_eq!(resp, "ERROR: unauthorized\n");
+
+        let (resp, _) = run_req("auth test-secret-123 ping\n", &mut reactor, &mut server);
+        assert_eq!(resp, "pong\n");
+
+        let (resp, reqs) = run_req("auth test-secret-123 reload\n", &mut reactor, &mut server);
+        assert!(resp.contains("Reloading"));
+        assert_eq!(reqs, vec![IpcRequest::Reload]);
+
         server.cleanup(&mut reactor);
     }
 }

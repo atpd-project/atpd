@@ -134,6 +134,8 @@ pub struct CoreConfig {
     pub ksu_prop_sync: bool,
     pub tcp_congestion: String,
     pub ipc_allowed_uid: Option<u32>,
+    pub ipc_tcp_port: u16,
+    pub ipc_secret: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,6 +390,8 @@ impl Default for Config {
                 ksu_prop_sync: true,
                 tcp_congestion: "auto".to_string(),
                 ipc_allowed_uid: None,
+                ipc_tcp_port: 0,
+                ipc_secret: String::new(),
             },
             interface: InterfaceConfig {
                 vpn_auto_mode: true,
@@ -1122,6 +1126,14 @@ pub fn classify_reload(current: &Config, candidate: &Config) -> ReloadClassifica
     if current.core.ipc_allowed_uid != candidate.core.ipc_allowed_uid {
         changes |= ReloadChanges::REQUIRES_RESTART;
         restart_fields.push("IPC_ALLOWED_UID");
+    }
+    if current.core.ipc_tcp_port != candidate.core.ipc_tcp_port {
+        changes |= ReloadChanges::REQUIRES_RESTART;
+        restart_fields.push("IPC_TCP_PORT");
+    }
+    if current.core.ipc_secret != candidate.core.ipc_secret {
+        changes |= ReloadChanges::REQUIRES_RESTART;
+        restart_fields.push("IPC_SECRET");
     }
     if current.core.core_user != candidate.core.core_user
         || current.core.core_group != candidate.core.core_group

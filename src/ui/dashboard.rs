@@ -522,6 +522,17 @@ pub fn status_json_to_string(snapshot: &StatusSnapshot) -> String {
             "memory_bytes".to_string(),
             JsonValue::Number(memory_bytes.to_string()),
         ),
+        (
+            "atpd_version".to_string(),
+            JsonValue::String(crate::version::get_full_version().to_string()),
+        ),
+        (
+            "last_error".to_string(),
+            match &snapshot.last_error {
+                Some(err) => JsonValue::String(err.clone()),
+                None => JsonValue::Null,
+            },
+        ),
     ]);
 
     payload.to_string()
