@@ -465,21 +465,63 @@ pub fn apply_ipv6_leak_guard_from_config_file(conf_path: &str) -> io::Result<()>
     apply_ipv6_leak_guard(guard.as_ref())
 }
 
-/// Applies IPv6 leak guard only when the active core uses sing-box `config.json`.
+/// Default IPv6 WebRTC leak guard for `honk` eBPF datapath.
+///
+/// Blocks public IPv6 default-route socket probes from Android apps (`uid >= 10000`)
+/// while allowing `honk-core` (`uid 0`), Tailscale ULA (`fc00::/7`), link-local,
+/// and multicast destinations.
+pub fn honk_ipv6_leak_guard() -> Ipv6LeakGuard {
+    Ipv6LeakGuard {
+        table: None,
+        core_mark: None,
+        first_uid: FIRST_APPLICATION_UID,
+        include_uids: None,
+        exclude_uids: Vec::new(),
+        loopback_source: false,
+        block: true,
+    }
+}
+
+fn guard_for_core(
+    core: crate::config::ResolvedCore,
+    conf_path: &str,
+) -> io::Result<Option<Ipv6LeakGuard>> {
+    match core {
+        crate::config::ResolvedCore::SingBox => guard_from_config_file(conf_path),
+        crate::config::ResolvedCore::Honk => {
+            if !Path::new(conf_path).exists() {
+                return Ok(None);
+            }
+            Ok(Some(honk_ipv6_leak_guard()))
+        }
+    }
+}
+
+/// Applies IPv6 leak guard for the active core (`sing-box` `config.json` or `honk` `config.dae`).
 pub fn apply_ipv6_leak_guard_for_core(
     core: crate::config::ResolvedCore,
     conf_path: &str,
 ) -> io::Result<()> {
-    if core == crate::config::ResolvedCore::Honk {
-        return Ok(());
-    }
-    apply_ipv6_leak_guard_from_config_file(conf_path)
+    let guard = guard_for_core(core, conf_path)?;
+    crate::log_info!(
+        "IPv6 leak guard: applying rules (active={})",
+        guard.is_some()
+    );
+    apply_ipv6_leak_guard(guard.as_ref())
 }
 
 /// Re-applies the guard only if its rules or lo address were flushed (e.g. by
 /// netd); the rule multicast groups are not subscribed to, so this runs from the
 /// netlink debounce. Rate-limited because it forks a shell on the reactor thread.
 pub fn reconcile_ipv6_leak_guard(conf_path: &str) -> io::Result<()> {
+    reconcile_ipv6_leak_guard_for_core(crate::config::ResolvedCore::SingBox, conf_path)
+}
+
+/// Reconciles IPv6 leak guard for the active core (`sing-box` or `honk`).
+pub fn reconcile_ipv6_leak_guard_for_core(
+    core: crate::config::ResolvedCore,
+    conf_path: &str,
+) -> io::Result<()> {
     {
         let mut last = LAST_RECONCILE.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|t| t.elapsed() < RECONCILE_MIN_INTERVAL) {
@@ -487,7 +529,7 @@ pub fn reconcile_ipv6_leak_guard(conf_path: &str) -> io::Result<()> {
         }
         *last = Some(Instant::now());
     }
-    let guard = guard_from_config_file(conf_path)?;
+    let guard = guard_for_core(core, conf_path)?;
     let cmds = ipv6_leak_guard_commands(guard.as_ref());
     let route_add = format!("rule add pref {}", ROUTE_PREF);
     let need_rules = cmds.iter().any(|c| c.contains(&route_add));
@@ -510,17 +552,6 @@ pub fn reconcile_ipv6_leak_guard(conf_path: &str) -> io::Result<()> {
     }
     crate::log_warn!("IPv6 leak guard: rules or lo address missing, re-applying");
     exec_leak_guard_commands(&cmds)
-}
-
-/// Reconciles IPv6 leak guard only when the active core uses sing-box `config.json`.
-pub fn reconcile_ipv6_leak_guard_for_core(
-    core: crate::config::ResolvedCore,
-    conf_path: &str,
-) -> io::Result<()> {
-    if core == crate::config::ResolvedCore::Honk {
-        return Ok(());
-    }
-    reconcile_ipv6_leak_guard(conf_path)
 }
 
 /// Cleans up any existing IPv6 leak guard rules and lo address.
@@ -717,16 +748,24 @@ mod tests {
     }
 
     #[test]
-    fn test_honk_skips_json_leak_guard() {
-        assert!(apply_ipv6_leak_guard_for_core(
-            crate::config::ResolvedCore::Honk,
-            "/nonexistent/config.dae"
-        )
-        .is_ok());
-        assert!(reconcile_ipv6_leak_guard_for_core(
-            crate::config::ResolvedCore::Honk,
-            "/nonexistent/config.dae"
-        )
-        .is_ok());
+    fn test_honk_ipv6_leak_guard() {
+        assert_eq!(
+            guard_for_core(crate::config::ResolvedCore::Honk, "/nonexistent/config.dae").unwrap(),
+            None
+        );
+        let guard = honk_ipv6_leak_guard();
+        assert!(guard.block);
+        assert_eq!(guard.first_uid, FIRST_APPLICATION_UID);
+        assert_eq!(guard.table, None);
+        let cmds = ipv6_leak_guard_commands(Some(&guard));
+        assert!(cmds
+            .iter()
+            .any(|c| c == "ip -6 rule add pref 21900 to fc00::/7 goto 21902"));
+        assert!(cmds
+            .iter()
+            .any(|c| c == "ip -6 rule add pref 21900 uidrange 0-9999 goto 21902"));
+        assert!(cmds
+            .iter()
+            .any(|c| c == "ip -6 rule add pref 21901 unreachable"));
     }
 }

@@ -793,9 +793,7 @@ impl App {
     pub fn teardown(&mut self) {
         crate::log_info!("Reactor exited, cleaning up...");
         let _ = self.supervisor.stop(&mut self.reactor);
-        if self.supervisor.core == ResolvedCore::SingBox {
-            let _ = crate::netlink::leak_guard::cleanup_ipv6_leak_guard();
-        }
+        let _ = crate::netlink::leak_guard::cleanup_ipv6_leak_guard();
         self.api.shutdown();
         self.netlink.close(&mut self.reactor);
         self.ipc.cleanup(&mut self.reactor);
