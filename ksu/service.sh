@@ -11,7 +11,8 @@ update_prop_from_status() {
     [ -f "$PROP" ] || return 0
     status_out="$("$ATPD" -c "$ATP_CONF" -n status 2>/dev/null || true)"
     core="unknown"
-    if printf '%s\n' "$status_out" | grep -q "Clash API"; then
+    if printf '%s\n' "$status_out" | grep -q "Honk Native API" || \
+       printf '%s\n' "$status_out" | grep -q "Clash API"; then
         core="honk"
     elif printf '%s\n' "$status_out" | grep -q "Native API"; then
         core="sing-box"

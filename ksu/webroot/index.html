@@ -177,7 +177,7 @@ function renderStatus(raw, configuredCore) {
   const vpnIface = parseField(vpnSec, "Interface");
 
   let core = configuredCore || "unknown";
-  if (apiEngine.includes("Clash API")) core = "honk";
+  if (apiEngine.includes("Honk Native API") || apiEngine.includes("Clash API")) core = "honk";
   else if (apiEngine.includes("Native API")) core = "sing-box";
 
   const healthy = proxyState.includes("RUNNING / healthy");
