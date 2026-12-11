@@ -129,12 +129,41 @@ jobs:
         id: pkg
         run: |
           TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          VER="${TAG#v}"
+          VERSION_CODE="$(git rev-list --count HEAD)"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           mkdir -p dist pkg-android
           install -m 755 build-bionic/atpd pkg-android/atpd
           cp README.md pkg-android/
-          tar -czvf "dist/atpd-${TAG#v}-android-arm64.tar.gz" -C pkg-android .
-          sh scripts/package-ksu-module.sh build-bionic/atpd "${TAG#v}" "dist/atpd-${TAG#v}-ksu-arm64.zip"
+          tar -czvf "dist/atpd-${VER}-android-arm64.tar.gz" -C pkg-android .
+          VERSION_CODE="$VERSION_CODE" sh scripts/package-ksu-module.sh build-bionic/atpd "$VER" "dist/atpd-${VER}-ksu-arm64.zip"
+          {
+            echo "# atpd v${VER}"
+            echo ""
+            prev_tag="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+            if [ -n "$prev_tag" ]; then
+              git log "${prev_tag}..HEAD" --pretty=format:'- %s (%h)'
+            else
+              git log -n 20 --pretty=format:'- %s (%h)'
+            fi
+            echo ""
+          } > dist/changelog.md
+          python3 - "$TAG" "$VER" "$VERSION_CODE" "${{ github.repository }}" <<'PY'
+          import json, sys
+          tag, ver, vc, repo = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+          data = {
+              "version": f"v{ver}",
+              "versionCode": vc,
+              "zipUrl": f"{base}/atpd-{ver}-ksu-arm64.zip",
+              "changelog": f"{base}/changelog.md",
+          }
+          with open("dist/update.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          PY
+          cat dist/update.json
           (cd dist && sha256sum atpd-*.tar.gz atpd-*.zip > sha256sums.txt && cat sha256sums.txt)
 
       - name: Create GitHub Release
@@ -152,7 +181,22 @@ jobs:
             --generate-notes \
             dist/atpd-*.tar.gz \
             dist/atpd-*.zip \
+            dist/update.json \
+            dist/changelog.md \
             dist/sha256sums.txt
+
+      - name: Sync ksu/update.json on main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          cp dist/update.json ksu/update.json
+          if ! git diff --quiet ksu/update.json 2>/dev/null || [ -n "$(git status --porcelain ksu/update.json)" ]; then
+            git add ksu/update.json
+            git commit -m "chore(ksu): update ksu/update.json for ${{ steps.pkg.outputs.tag }} [skip ci]"
+            git push origin main || echo "::warning::Failed to push ksu/update.json to main"
+          fi
 
       - name: Update Dashboard Issue & Telegram Broadcast
         env:

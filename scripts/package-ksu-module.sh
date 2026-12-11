@@ -11,6 +11,10 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 VERSION="${2:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n 1)}"
 VERSION="${VERSION#v}"
+VERSION_CODE="${VERSION_CODE:-$(git -C "$REPO_ROOT" rev-list --count HEAD 2>/dev/null || echo 1)}"
+case "$VERSION_CODE" in
+    ''|*[!0-9]*) VERSION_CODE=1 ;;
+esac
 OUT_ZIP="${3:-$REPO_ROOT/dist/atpd-${VERSION}-ksu-arm64.zip}"
 
 [ -f "$ATPD_BIN" ] || {
@@ -27,19 +31,22 @@ done
 
 sh -n "$REPO_ROOT/ksu/customize.sh" "$REPO_ROOT/ksu/service.sh" "$REPO_ROOT/ksu/action.sh" "$REPO_ROOT/ksu/atpd_service.sh"
 
-python3 - "$REPO_ROOT" "$ATPD_BIN" "$VERSION" "$OUT_ZIP" <<'PY'
+python3 - "$REPO_ROOT" "$ATPD_BIN" "$VERSION" "$VERSION_CODE" "$OUT_ZIP" <<'PY'
 import os, stat, sys, zipfile
 from pathlib import Path
 
 repo = Path(sys.argv[1])
 atpd_bin = Path(sys.argv[2])
 version = sys.argv[3]
-out_zip = Path(sys.argv[4])
+version_code = sys.argv[4]
+out_zip = Path(sys.argv[5])
 
 prop_lines = []
 for line in (repo / "ksu" / "module.prop").read_text(encoding="utf-8").splitlines():
     if line.startswith("version="):
-        prop_lines.append(f"version={version}")
+        prop_lines.append(f"version=v{version}")
+    elif line.startswith("versionCode="):
+        prop_lines.append(f"versionCode={version_code}")
     else:
         prop_lines.append(line)
 module_prop = ("\n".join(prop_lines) + "\n").encode("utf-8")

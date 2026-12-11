@@ -1,6 +1,7 @@
 id=atp-core-switcher
 name=ATP Proxy (honk / sing-box)
-version=dev
+version=v0.0.0-dev
 versionCode=1
 author=atpd-project
 description=ATP dual-core service (/data/adb/atp) - tap Action to switch honk <-> sing-box
+updateJson=https://raw.githubusercontent.com/atpd-project/atpd/main/ksu/update.json
