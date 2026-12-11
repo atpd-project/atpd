@@ -310,6 +310,15 @@ pub fn config_validate_values(cfg: &Config) -> Result<(), ConfigError> {
         )));
     }
 
+    if cfg.core.ipc_tcp_port > 0
+        && cfg.core.ipc_secret.len() < crate::ipc::server::IPC_SECRET_MIN_LEN
+    {
+        return Err(ConfigError::Validation(format!(
+            "IPC_TCP_PORT requires IPC_SECRET of at least {} bytes",
+            crate::ipc::server::IPC_SECRET_MIN_LEN
+        )));
+    }
+
     for (field, val) in [
         ("CORE_BIN", &cfg.core.core_bin),
         ("CORE_CONFIG", &cfg.core.core_config),

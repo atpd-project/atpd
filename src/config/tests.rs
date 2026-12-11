@@ -398,6 +398,8 @@ fn test_config_validation_cases() {
     expect_invalid("VPN_AUTO_MODE=2\n");
     expect_invalid("UI_EMOJI_ENABLED=-1\n");
     expect_invalid("API_PORT=9080\nAPI_PORT=9090\n");
+    expect_invalid("IPC_TCP_PORT=9999\n");
+    expect_invalid("IPC_TCP_PORT=9999\nIPC_SECRET=short\n");
 
     // 64 'x' for API_HOST
     let x64 = "x".repeat(64);
@@ -657,6 +659,19 @@ fn test_core_auto_detection() {
     ));
     let cfg_explicit = load(&explicit_conf).expect("explicit honk load");
     assert_eq!(cfg_explicit.resolved_core(), ResolvedCore::Honk);
+
+    // 6. Auto honors CORE_BIN/CORE_CONFIG overrides over data_dir contents
+    let (ovr_dir, _og) = create_temp_dir();
+    let ovr_dae = ovr_dir.join("my.dae");
+    std::fs::write(&ovr_dae, "global {}\n").expect("write override dae");
+    let (ovr_conf, _oc) = create_temp_conf(&format!(
+        "DATA_DIR={}\nCORE_BIN={}\nCORE_CONFIG={}\n",
+        dir.to_string_lossy(),
+        ovr_dir.join("honk-core-v2").to_string_lossy(),
+        ovr_dae.to_string_lossy()
+    ));
+    let cfg_ovr = load(&ovr_conf).expect("override auto load");
+    assert_eq!(cfg_ovr.resolved_core(), ResolvedCore::Honk);
 }
 
 #[test]

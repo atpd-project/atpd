@@ -25,6 +25,11 @@ pub const UDS_PATH_MAX: usize = 108;
 pub const UDS_MAX_CLIENTS: usize = 32;
 pub const UDS_IDLE_TIMEOUT_MS: u64 = 5000;
 pub const UDS_IDLE_SCAN_MS: u64 = 1000;
+/// TCP has its own cap so unauthenticated loopback clients cannot starve UDS control.
+pub const TCP_MAX_CLIENTS: usize = 4;
+/// After a failed TCP auth, all new TCP connections are refused for this long.
+pub const TCP_AUTH_FAIL_LOCKOUT_MS: u64 = 1000;
+pub const IPC_SECRET_MIN_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcRequest {
@@ -79,6 +84,7 @@ struct UdsClient {
     output: Vec<u8>,
     output_off: usize,
     last_activity_ms: u64,
+    accepted_ms: u64,
     post_write_request: Option<IpcRequest>,
 }
 
@@ -94,6 +100,7 @@ pub struct IpcServer {
     next_client_token: u64,
     idle_timer_id: Option<TimerId>,
     idle_timeout_ms: u64,
+    tcp_locked_until_ms: u64,
     clients: Vec<UdsClient>,
 }
 
@@ -197,6 +204,7 @@ impl IpcServer {
             next_client_token: client_token_base,
             idle_timer_id: Some(timer_id),
             idle_timeout_ms: UDS_IDLE_TIMEOUT_MS,
+            tcp_locked_until_ms: 0,
             clients: Vec::new(),
         })
     }
@@ -208,10 +216,10 @@ impl IpcServer {
         listen_token: u64,
         reactor: &mut Reactor,
     ) -> io::Result<u16> {
-        if secret.is_empty() {
+        if secret.len() < IPC_SECRET_MIN_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "IPC secret is required to enable loopback TCP control",
+                "IPC secret of at least 16 bytes is required to enable loopback TCP control",
             ));
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
@@ -243,7 +251,13 @@ impl IpcServer {
         let now = Reactor::now_ms();
         let timeout = self.idle_timeout_ms;
         self.clients.retain(|c| {
-            let keep = now.saturating_sub(c.last_activity_ms) < timeout;
+            // TCP gets an absolute deadline so trickling bytes cannot hold a slot.
+            let since = if c.stream.is_tcp() {
+                c.accepted_ms
+            } else {
+                c.last_activity_ms
+            };
+            let keep = now.saturating_sub(since) < timeout;
             if !keep {
                 let _ = r.remove_fd(c.stream.as_raw_fd());
             }
@@ -276,10 +290,10 @@ impl IpcServer {
         ipc_secret: Option<&str>,
         status: &dyn Fn() -> StatusSnapshot,
         stats: crate::reactor::ReactorStats,
-    ) {
+    ) -> bool {
         if cmd_bytes.len() >= UDS_BUFFER_SIZE - 1 {
             Self::queue_response(client, b"ERROR: command too long\n");
-            return;
+            return false;
         }
 
         let cmd_str = match std::str::from_utf8(cmd_bytes) {
@@ -289,38 +303,38 @@ impl IpcServer {
                     client,
                     b"Unknown command. Type 'help' for available commands.\n",
                 );
-                return;
+                return false;
             }
         };
 
         let trimmed = cmd_str.trim();
         if trimmed.is_empty() {
-            return;
+            return false;
         }
 
         let trimmed = if client.stream.is_tcp() {
             let Some(expected) = ipc_secret.filter(|s| !s.is_empty()) else {
                 Self::queue_response(client, b"ERROR: unauthorized\n");
-                return;
+                return true;
             };
             let Some(rest) = trimmed.strip_prefix("auth ") else {
                 Self::queue_response(client, b"ERROR: unauthorized\n");
-                return;
+                return true;
             };
             let Some((provided, cmd)) = rest.split_once(' ') else {
                 Self::queue_response(client, b"ERROR: unauthorized\n");
-                return;
+                return true;
             };
             if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
                 Self::queue_response(client, b"ERROR: unauthorized\n");
-                return;
+                return true;
             }
             cmd.trim()
         } else {
             trimmed
         };
         if trimmed.is_empty() {
-            return;
+            return false;
         }
 
         if trimmed == "status" {
@@ -379,6 +393,7 @@ impl IpcServer {
                 b"Unknown command. Type 'help' for available commands.\n",
             );
         }
+        false
     }
 
     fn flush_client(client: &mut UdsClient, r: &mut Reactor, now: u64) -> Result<bool, ()> {
@@ -420,7 +435,7 @@ impl IpcServer {
 
                 // Dropping a rejected stream closes it.
                 if !check_client_uid(&stream, self.allowed_uid)
-                    || self.clients.len() >= UDS_MAX_CLIENTS
+                    || self.clients.iter().filter(|c| !c.stream.is_tcp()).count() >= UDS_MAX_CLIENTS
                     || stream.set_nonblocking(true).is_err()
                 {
                     continue;
@@ -442,6 +457,7 @@ impl IpcServer {
                     output: Vec::new(),
                     output_off: 0,
                     last_activity_ms: now,
+                    accepted_ms: now,
                     post_write_request: None,
                 });
             }
@@ -456,7 +472,11 @@ impl IpcServer {
                     Err(_) => break,
                 };
 
-                if self.clients.len() >= UDS_MAX_CLIENTS || stream.set_nonblocking(true).is_err() {
+                let tcp_count = self.clients.iter().filter(|c| c.stream.is_tcp()).count();
+                if now < self.tcp_locked_until_ms
+                    || tcp_count >= TCP_MAX_CLIENTS
+                    || stream.set_nonblocking(true).is_err()
+                {
                     continue;
                 }
                 let _ = stream.set_nodelay(true);
@@ -477,6 +497,7 @@ impl IpcServer {
                     output: Vec::new(),
                     output_off: 0,
                     last_activity_ms: now,
+                    accepted_ms: now,
                     post_write_request: None,
                 });
             }
@@ -548,13 +569,16 @@ impl IpcServer {
                         .position(|&b| b == b'\n')
                     {
                         let cmd = client.input[..pos].to_vec();
-                        Self::process_command(
+                        let auth_failed = Self::process_command(
                             client,
                             &cmd,
                             self.ipc_secret.as_deref(),
                             status,
                             r.stats(),
                         );
+                        if auth_failed {
+                            self.tcp_locked_until_ms = now + TCP_AUTH_FAIL_LOCKOUT_MS;
+                        }
                         client.state = ClientState::Writing;
                         let _ = r.modify_fd(client.stream.as_raw_fd(), WRITE | EDGE);
                     }
@@ -872,7 +896,7 @@ mod tests {
         let allowed_uid = rustix::process::geteuid().as_raw();
         let mut server = IpcServer::new(&sock_path, allowed_uid, 10, 100, &mut reactor).unwrap();
         let port = server
-            .enable_tcp(0, "test-secret-123", 11, &mut reactor)
+            .enable_tcp(0, "test-secret-0123456", 11, &mut reactor)
             .unwrap();
         let dummy_status = StatusSnapshot::default;
 
@@ -885,9 +909,10 @@ mod tests {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                stream.write_all(cmd.as_bytes()).unwrap();
+                // A locked-out connection is closed unread, so I/O errors mean "".
+                let _ = stream.write_all(cmd.as_bytes());
                 let mut out = String::new();
-                stream.read_to_string(&mut out).unwrap();
+                let _ = stream.read_to_string(&mut out);
                 out
             });
             let mut reqs = Vec::new();
@@ -913,14 +938,24 @@ mod tests {
 
         let (resp, _) = run_req("ping\n", &mut reactor, &mut server);
         assert_eq!(resp, "ERROR: unauthorized\n");
+        server.tcp_locked_until_ms = 0;
 
         let (resp, _) = run_req("auth wrong-secret ping\n", &mut reactor, &mut server);
         assert_eq!(resp, "ERROR: unauthorized\n");
 
-        let (resp, _) = run_req("auth test-secret-123 ping\n", &mut reactor, &mut server);
+        // Lockout: an immediate retry is refused even with the right secret.
+        let (resp, _) = run_req("auth test-secret-0123456 ping\n", &mut reactor, &mut server);
+        assert_eq!(resp, "");
+        server.tcp_locked_until_ms = 0;
+
+        let (resp, _) = run_req("auth test-secret-0123456 ping\n", &mut reactor, &mut server);
         assert_eq!(resp, "pong\n");
 
-        let (resp, reqs) = run_req("auth test-secret-123 reload\n", &mut reactor, &mut server);
+        let (resp, reqs) = run_req(
+            "auth test-secret-0123456 reload\n",
+            &mut reactor,
+            &mut server,
+        );
         assert!(resp.contains("Reloading"));
         assert_eq!(reqs, vec![IpcRequest::Reload]);
 

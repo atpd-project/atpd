@@ -564,6 +564,11 @@ impl Supervisor {
 
                 if self.start_time_ms > 0 && now.saturating_sub(self.start_time_ms) >= timeout_ms {
                     crate::log_warn!("Service: startup timed out after {}s", timeout_ms / 1000);
+                    self.last_error = Some(format!(
+                        "{} startup timed out after {}s",
+                        self.core.display_name(),
+                        timeout_ms / 1000
+                    ));
                     if let Some(pid) = self.child_pid {
                         if let Some(target) = rustix::process::Pid::from_raw(pid) {
                             let _ = rustix::process::kill_process(
@@ -587,6 +592,10 @@ impl Supervisor {
                                 self.validated_pid = true;
                             } else {
                                 crate::log_warn!("Service: PID {} validation failed, killing", pid);
+                                self.last_error = Some(format!(
+                                    "{} PID validation failed",
+                                    self.core.display_name()
+                                ));
                                 if let Some(target) = rustix::process::Pid::from_raw(pid) {
                                     let _ = rustix::process::kill_process(
                                         target,
@@ -672,9 +681,15 @@ impl Supervisor {
         let mut child_still_running = false;
         loop {
             match rustix::process::waitpid(target, rustix::process::WaitOptions::NOHANG) {
-                Ok(Some((reaped_pid, _status))) => {
+                Ok(Some((reaped_pid, status))) => {
                     if target == Some(reaped_pid) {
                         waited_reaped = true;
+                        let name = self.core.display_name();
+                        if let Some(code) = status.exit_status().filter(|&c| c != 0) {
+                            self.last_error = Some(format!("{} exited with code {}", name, code));
+                        } else if let Some(sig) = status.terminating_signal() {
+                            self.last_error = Some(format!("{} killed by signal {}", name, sig));
+                        }
                     }
                     break;
                 }
@@ -797,6 +812,8 @@ impl Supervisor {
     }
 
     fn spawn_process(&mut self) -> Result<(i32, u64), SupervisorError> {
+        // Each attempt reports only its own failure.
+        self.last_error = None;
         let res = process::service_spawn_for_core(
             self.core,
             &self.bin_path,

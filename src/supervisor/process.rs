@@ -260,6 +260,12 @@ pub fn validate_process(pid: i32, expected_starttime: u64, bin_path: &str) -> bo
                 return true;
             }
         }
+        // bin_path may be a symlink (e.g. CORE_BIN override); /proc/<pid>/exe is always resolved.
+        if let Ok(resolved) = std::fs::canonicalize(bin_path) {
+            if resolved == target {
+                return true;
+            }
+        }
     }
 
     let comm_path = format!("/proc/{}/comm", pid);

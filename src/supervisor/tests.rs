@@ -1019,6 +1019,20 @@ fn test_honk_spawn_and_validate_process() {
 }
 
 #[test]
+fn test_validate_process_accepts_symlinked_bin() {
+    let env = TestEnv::new("");
+    let link = env.dir.join("sb");
+    std::os::unix::fs::symlink(std::fs::canonicalize("/bin/sleep").unwrap(), &link).unwrap();
+    let mut child = std::process::Command::new(&link).arg("30").spawn().unwrap();
+    // Wait for exec so /proc/<pid>/exe points at the real binary.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let ok = process::validate_process(child.id() as i32, 0, link.to_str().unwrap());
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(ok);
+}
+
+#[test]
 fn test_resolve_honk_runtime_dir_relative_and_absolute() {
     let rel = process::resolve_honk_runtime_dir("/data/adb/atp", "run/honk_rt");
     assert_eq!(rel, "/data/adb/atp/run/honk_rt");
