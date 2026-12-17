@@ -136,13 +136,29 @@ impl Supervisor {
         let bin_path = if !cfg.core.core_bin.is_empty() {
             cfg.core.core_bin.clone()
         } else {
-            format!("{}/bin/{}", base_dir, spec.bin_name)
+            let primary = format!("{}/bin/{}", base_dir, spec.bin_name);
+            // Dual-name compat: honk-box is preferred; the pre-rename
+            // honk-core (still shipped in beta.19 assets) is used only when
+            // honk-box is absent. Config load already logged the warning.
+            match core.legacy_bin_name() {
+                Some(legacy) if !Path::new(&primary).exists() => {
+                    let legacy_path = format!("{}/bin/{}", base_dir, legacy);
+                    if Path::new(&legacy_path).exists() {
+                        legacy_path
+                    } else {
+                        primary
+                    }
+                }
+                _ => primary,
+            }
         };
-        let conf_path = if !cfg.core.core_config.is_empty() {
-            cfg.core.core_config.clone()
-        } else {
-            format!("{}/{}", base_dir, spec.conf_name)
-        };
+        // Per-core config file (honk.json / sing-box.json), with the
+        // legacy shared config.json compat fallback when the per-core
+        // file is absent. Config load already logged the migration
+        // warning for the fallback; the old file is never touched.
+        let (conf_path_buf, _conf_source) =
+            crate::config::resolve_core_config_path(base_dir, &cfg.core.core_config, core);
+        let conf_path = conf_path_buf.to_string_lossy().into_owned();
         let log_path = if !cfg.core.core_log_file.is_empty() {
             cfg.core.core_log_file.clone()
         } else {
@@ -584,7 +600,8 @@ impl Supervisor {
                 if self.starting_child_alive() {
                     if let Some(pid) = self.child_pid {
                         if !self.validated_pid {
-                            if process::validate_process(
+                            if process::validate_process_for_core(
+                                self.core,
                                 pid,
                                 self.child_starttime_ticks,
                                 &self.bin_path,

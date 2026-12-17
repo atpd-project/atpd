@@ -39,9 +39,14 @@ env:
   # Pinned nightly + build-std (optimize_for_size + immediate-abort) cuts release binary size by >50%.
   RELEASE_NIGHTLY: nightly-2026-10-20
   RELEASE_SIZE_RUSTFLAGS: -Z unstable-options -C panic=immediate-abort -C force-unwind-tables=no -Z location-detail=none
-  # honk-core built from a release tag: release assets are Android/bionic only and cannot run here.
-  HONK_REPO: https://github.com/atpd-project/honk.git
-  HONK_TAG: v0.1.0-beta.8
+  # honk-box built from a release tag: release assets are Android/bionic only and cannot run here.
+  # NOTE: v0.1.0-beta.19 predates the honk -> honk-box rename inside the tree
+  # (assets are still honk-android-arm64.tar.gz / honk-core, config is still
+  # .dae, and there is no crates/honk-box or run/check CLI yet). The build step
+  # below handles both layouts; bump HONK_TAG to the first honk-box release
+  # that ships the JSON config + run/check CLI for the lifecycle lane to pass.
+  HONK_REPO: https://github.com/atpd-project/honk-box.git
+  HONK_TAG: v0.1.0-beta.19
   # Same reF1nd build atpd's integration lane uses.
   SINGBOX_URL: https://github.com/reF1nd/sing-box-releases/releases/download/v1.14.0-reF1nd.1/sing-box-1.14.0-reF1nd.1-linux-arm64-glibc.tar.gz
   SINGBOX_FALLBACK_URL: https://github.com/reF1nd/sing-box-releases/releases/download/v1.14.0-reF1nd.1/sing-box-1.14.0-reF1nd.1-android-arm64.tar.gz
@@ -87,7 +92,7 @@ jobs:
 
   # ============================================================================
   # ARM64 lane (production target: Google Pixel / Android bionic)
-  # Repository Checks -> Sanitizer ARM64 -> Release ARM64 (glibc, integration binary) -> Integration ARM64 (sing-box, honk)
+  # Repository Checks -> Sanitizer ARM64 -> Release ARM64 (glibc, integration binary) -> Integration ARM64 (sing-box, honk-box)
   #                                      -> Release ARM64 (Android bionic, shipped binary)
   # ============================================================================
   sanitizer-arm64:
@@ -348,35 +353,73 @@ jobs:
             echo '```' >> $GITHUB_STEP_SUMMARY
           fi
 
-  # honk-core lifecycle against the release binary. Built without `ebpf`, honk runs its
+  # honk-box lifecycle against the release binary. Built without `ebpf`, honk-box runs its
   # datapath in mock mode, so no kernel 6.12+ is needed; the Clash API is real.
-  integration-honk-arm64:
-    name: "Integration ARM64 (honk)"
+  # The lifecycle script feeds honk.json to `honk-box check` and sing-box.json
+  # to `sing-box check` (per-core files), so this lane downloads sing-box too.
+  # Accepted red window: v0.1.0-beta.19 has no check subcommand (pre-rename
+  # .dae CLI), so this lane stays red until HONK_TAG bumps to the first
+  # honk-box rename release. That is expected and must not be masked by
+  # skipping the lane or the check.
+  integration-honk-box-arm64:
+    name: "Integration ARM64 (honk-box)"
     needs: [release-arm64]
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Restore honk-core
-        id: honk-cache
+      - name: Restore honk-box
+        id: honk-box-cache
         uses: actions/cache@v5
         with:
-          path: honk-bin/honk-core
-          key: honk-core-${{ env.HONK_TAG }}-clash-api-${{ runner.os }}-${{ runner.arch }}
+          path: honk-bin/honk-box
+          # v2 + feature set in the key: a pre-rename cache entry (honk-core,
+          # clash-api only) can never satisfy this lane.
+          key: honk-box-v2-${{ env.HONK_TAG }}-core-clash-api-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Build honk-core
-        if: steps.honk-cache.outputs.cache-hit != 'true'
+      - name: Build honk-box
+        if: steps.honk-box-cache.outputs.cache-hit != 'true'
         run: |
-          git init -q honk-src
-          git -C honk-src fetch -q --depth 1 "$HONK_REPO" "refs/tags/$HONK_TAG"
-          git -C honk-src checkout -q FETCH_HEAD
-          cd honk-src
-          # Installs the toolchain pinned in honk's rust-toolchain.toml.
+          git init -q honk-box-src
+          git -C honk-box-src fetch -q --depth 1 "$HONK_REPO" "refs/tags/$HONK_TAG"
+          git -C honk-box-src checkout -q FETCH_HEAD
+          cd honk-box-src
+          # Installs the toolchain pinned in honk-box's rust-toolchain.toml.
           rustup toolchain install
-          cargo build --release --locked -p honk-core --no-default-features --features clash-api
+          # boring-sys (pulled in by the core gateway) builds BoringSSL from
+          # source and needs cmake + libclang, as in honk-box's own CI.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake libclang-dev clang
           mkdir -p ../honk-bin
-          cp target/release/honk-core ../honk-bin/honk-core
+          if [ -f crates/honk-box/Cargo.toml ]; then
+            # Current layout: honk-box is the binary crate (honk-core is the
+            # engine library). `core` selects the gateway entrypoint with the
+            # sing-box-style run/check CLI; without it the binary is the
+            # userspace-only runner and has no run/check subcommands.
+            # clash-api exists on both crates (honk-box forwards to honk-core).
+            cargo build --release --locked -p honk-box --bin honk-box \
+              --no-default-features --features core,clash-api
+            cp target/release/honk-box ../honk-bin/honk-box
+          else
+            # Pre-rename tags (<= v0.1.0-beta.19): no crates/honk-box yet, the
+            # binary crate is still honk-core. Build it and install the
+            # artifact under the new name so cache/comm/pgrep assertions use
+            # honk-box; its CLI/config are still the old .dae form, so the
+            # lifecycle lane only goes green once HONK_TAG moves past the
+            # rename release.
+            cargo build --release --locked -p honk-core --bin honk-core \
+              --no-default-features --features clash-api
+            cp target/release/honk-core ../honk-bin/honk-box
+          fi
+
+      - name: Download sing-box (sing-box.json check)
+        run: |
+          mkdir -p /tmp/sb-arm sing-box-bin
+          curl -fsSL -o /tmp/sb-arm/sing-box.tar.gz "$SINGBOX_URL" || curl -fsSL -o /tmp/sb-arm/sing-box.tar.gz "$SINGBOX_FALLBACK_URL"
+          tar -xzf /tmp/sb-arm/sing-box.tar.gz -C /tmp/sb-arm/
+          install -m 755 "$(find /tmp/sb-arm -type f -name sing-box)" sing-box-bin/sing-box
+          sing-box-bin/sing-box version
 
       - name: Download Native Release Binary
         uses: actions/download-artifact@v8
@@ -384,18 +427,18 @@ jobs:
           name: atpd-native-arm64
           path: build/bin
 
-      - name: Run honk Lifecycle Integration Test
+      - name: Run honk-box Lifecycle Integration Test
         run: |
-          chmod +x build/bin/atpd honk-bin/honk-core
-          honk-bin/honk-core --version
-          timeout 180s sudo -E bash .github/scripts/test_honk_lifecycle.sh build/bin/atpd honk-bin/honk-core
+          chmod +x build/bin/atpd honk-bin/honk-box
+          honk-bin/honk-box --version
+          timeout 180s sudo -E bash .github/scripts/test_honk_box_lifecycle.sh build/bin/atpd honk-bin/honk-box "$PWD/sing-box-bin/sing-box"
 
   # ============================================================================
   # Final CI Verdict
   # ============================================================================
   final-ci-verdict:
     name: "Final CI Verdict"
-    needs: [integration-arm64, integration-honk-arm64, release-arm64-bionic, repository-checks]
+    needs: [integration-arm64, integration-honk-box-arm64, release-arm64-bionic, repository-checks]
     runs-on: ubuntu-latest
     steps:
       - name: Output Release Gate Summary
@@ -407,7 +450,7 @@ jobs:
           echo "  [PASS] ARM64:"
           echo "         - Sanitizer ARM64: ASan, TSan (+ sing-box integration under ASan)"
           echo "         - Release ARM64: clippy, tests, integration test binary"
-          echo "         - Integration ARM64 (honk): lifecycle, Clash API, crash recovery"
+          echo "         - Integration ARM64 (honk-box): lifecycle, Clash API, crash recovery, honk.json/sing-box.json dual check"
           echo "         - Release ARM64 (Android bionic): NDK build, 16 KB alignment"
           echo "         - Integration ARM64 (sing-box): Lifecycle, Crash Recovery, Config, Benchmark"
           echo "================================================================================"

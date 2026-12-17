@@ -2,22 +2,56 @@
 # ATP (Advanced Transparent Proxy) Sample Configuration
 # Location: <DATA_DIR>/atp.conf (DATA_DIR is auto-detected from atpd's path)
 #
-# To switch cores between sing-box and honk:
-#   1. Set CORE_TYPE="sing-box" or CORE_TYPE="honk" (or "auto")
+# To switch cores between sing-box and honk-box:
+#   1. Set CORE_TYPE="sing-box" or CORE_TYPE="honk-box" (or "auto";
+#      legacy CORE_TYPE="honk" is still accepted as an alias of "honk-box")
 #   2. Run `atpd reload` (live switch) or `atpd restart`
+#
+# Core layout under DATA_DIR (e.g. /data/adb/atp):
+#   bin/honk-box   honk-box binary. Legacy name bin/honk-core is still
+#                  recognized with a warning; honk-box wins if both exist.
+#   bin/sing-box   sing-box binary.
+#   honk.json      honk-box config: shared body + honk-box fragment.
+#   sing-box.json  sing-box config: same shared body + sing-box fragment.
+#                  (Keep the shared body -- nodes/groups/rules/DNS --
+#                  identical in both files; core-specific sections such
+#                  as the API endpoint form and eBPF inbound dialect go
+#                  only in that core's file. It is honk.json, not
+#                  honk-box.json.)
+#   config.json    Legacy shared config: compat-read with a visible
+#                  migration warning only when the active core's own
+#                  file is absent. Split it into honk.json +
+#                  sing-box.json; atpd/scripts never rename or delete it.
+#   config.dae     Legacy honk config: cannot be read (JSON only) and
+#                  fails with migration steps. Convert it to honk.json
+#                  and keep the .dae file as backup until verified;
+#                  atpd/scripts never delete it for you.
 # =============================================================================
 
 # -----------------------------------------------------------------------------
 # 1. Proxy Core Selection & Per-Core Overrides
 # -----------------------------------------------------------------------------
 
-# Proxy core: auto (default), sing-box, or honk
+# Proxy core: auto (default), sing-box, or honk-box ("honk" = legacy alias).
+#
+# auto detection probe order (Rust and KSU scripts agree):
+#   CORE_BIN / CORE_CONFIG override names first (honk.json -> honk-box,
+#   sing-box.json -> sing-box), then binaries (both installed ->
+#   honk-box; only one -> that core), then config files with honk.json
+#   probed before sing-box.json, then legacy config.dae -> honk-box.
+#   Otherwise sing-box fallback (logged, never silent).
+# So with both binaries installed, auto picks honk-box. Set
+# CORE_TYPE="sing-box" explicitly to pin sing-box.
 CORE_TYPE="auto"
 
 # Optional per-core CLI arguments (relative paths resolve under DATA_DIR).
 # When unset or empty, falls back to SERVICE_ARGS.
-# SINGBOX_ARGS="-c config.json -c ebpf-inbound.json"
-# HONK_ARGS=""
+# Each core is started as `<bin> run -D <DATA_DIR> -c <per-core file>`
+# (honk.json / sing-box.json) plus these extra arguments. A `-c` here
+# replaces the default file, so include the per-core file first when
+# appending an extra fragment. (HONK_ARGS/HONK_ENV names are retained.)
+# SINGBOX_ARGS="-c sing-box.json -c ebpf-inbound.json"
+# HONK_ARGS="-c honk.json -c honk-fragment.json"
 
 # Optional per-core environment variables (space-separated KEY=VALUE pairs).
 # When unset or empty, falls back to SERVICE_ENV.
@@ -50,9 +84,9 @@ UI_EMOJI_ENABLED=1
 TCP_CONGESTION="auto"
 
 # -----------------------------------------------------------------------------
-# 3. Core Control API (Auto-detected from config.json / config.dae when unset)
+# 3. Core Control API (Auto-detected from honk.json / sing-box.json when unset)
 # Leave API_HOST / API_PORT / API_SECRET commented out so switching between
-# sing-box (default 9080) and honk (default 9090) works without editing ports.
+# sing-box and honk-box works without editing ports.
 # -----------------------------------------------------------------------------
 
 # API_HOST="127.0.0.1"

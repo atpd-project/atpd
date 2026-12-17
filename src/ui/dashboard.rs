@@ -828,8 +828,8 @@ mod tests {
         assert!(!native_rendered.contains("Clash API (Port"));
 
         let summary = status_summary_to_string(&snapshot);
-        assert!(summary.contains("honk:      RUNNING / healthy (PID: 2000)"));
-        assert!(summary.contains("Data path: honk eBPF datapath"));
+        assert!(summary.contains("honk-box:  RUNNING / healthy (PID: 2000)"));
+        assert!(summary.contains("Data path: honk-box eBPF datapath"));
     }
 
     #[test]
@@ -884,7 +884,7 @@ mod tests {
         );
         assert_eq!(
             parsed.get("core_type").and_then(|v| v.as_str()),
-            Some("honk")
+            Some("honk-box")
         );
         assert_eq!(
             parsed.get("core_running").and_then(|v| v.as_bool()),

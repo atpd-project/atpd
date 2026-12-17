@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # On-device smoke test: swap in the Rust atpd, exercise it, always restore the C binary.
 # Run as root on the phone:  sh pixel-smoke.sh /data/local/tmp/atpd-rust [--vpn]
-# Writes a report to /data/local/tmp/atpd-smoke-report.txt. Never edits atp.conf or config.json.
+# Writes a report to /data/local/tmp/atpd-smoke-report.txt. Never edits atp.conf or the per-core configs (honk.json / sing-box.json).
 
 set -u
 ROOT=${ATP_ROOT:-/data/adb/atp}

@@ -9,7 +9,7 @@ Use PowerShell. Do not improvise steps that change the phone beyond what is writ
 
 ## Rules
 - Only run the commands below. Do not edit files on the phone by hand, except the manual restore in step 7.
-- Never edit `pixel-smoke.sh`, `/data/adb/atp/atp.conf` or `/data/adb/atp/config.json`.
+- Never edit `pixel-smoke.sh`, `/data/adb/atp/atp.conf`, `/data/adb/atp/honk.json` or `/data/adb/atp/sing-box.json`.
 - Never set `KEEP_RUST=1` unless the user explicitly asks to keep the Rust build installed.
 - If a step's check fails, stop and report the exact command and its full output. Do not retry with different flags.
 - The phone will lose its proxy for roughly 3–5 minutes while the test runs. Tell the user before step 5.

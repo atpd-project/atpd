@@ -53,13 +53,14 @@ pub fn build_service_args_for_core(
 
     let mut args = Vec::with_capacity(30);
     args.push(bin_path.to_string());
-    if core == ResolvedCore::SingBox {
-        args.push("run".to_string());
-
-        if !work_dir.is_empty() {
-            args.push("-D".to_string());
-            args.push(work_dir.to_string());
-        }
+    // Both cores share the sing-box CLI shape: `<bin> run -D <work> -c <conf>`.
+    // (Pre-rename honk-core took only `-c`; a legacy binary that rejects
+    // `run` fails preflight visibly instead of starting half-configured.)
+    let _ = core;
+    args.push("run".to_string());
+    if !work_dir.is_empty() {
+        args.push("-D".to_string());
+        args.push(work_dir.to_string());
     }
 
     if !has_custom_c && !conf_path.is_empty() {
@@ -227,7 +228,28 @@ pub fn service_is_alive(pid: i32, expected_starttime: u64) -> bool {
     }
 }
 
+#[cfg(test)]
 pub fn validate_process(pid: i32, expected_starttime: u64, bin_path: &str) -> bool {
+    validate_process_inner(pid, expected_starttime, bin_path, None)
+}
+
+/// Like `validate_process`, but the comm fallback only accepts names for the
+/// expected core (honk-box dual-recognizes legacy `honk-core`).
+pub fn validate_process_for_core(
+    core: ResolvedCore,
+    pid: i32,
+    expected_starttime: u64,
+    bin_path: &str,
+) -> bool {
+    validate_process_inner(pid, expected_starttime, bin_path, Some(core))
+}
+
+fn validate_process_inner(
+    pid: i32,
+    expected_starttime: u64,
+    bin_path: &str,
+    expected_core: Option<ResolvedCore>,
+) -> bool {
     if pid <= 0 {
         return false;
     }
@@ -271,7 +293,13 @@ pub fn validate_process(pid: i32, expected_starttime: u64, bin_path: &str) -> bo
     let comm_path = format!("/proc/{}/comm", pid);
     if let Ok(comm_content) = std::fs::read_to_string(&comm_path) {
         let comm = comm_content.trim();
-        if comm == "sing-box" || comm == "honk-core" {
+        let accepted = match expected_core {
+            Some(core) => core.accepts_comm(comm),
+            // No expected core: dual-recognize both current names plus the
+            // legacy honk-core name during the compat window.
+            None => matches!(comm, "sing-box" | "honk-box" | "honk-core"),
+        };
+        if accepted {
             return true;
         }
     }
@@ -398,6 +426,9 @@ pub fn service_spawn_for_core(
 
     cmd.env_remove("LD_PRELOAD");
     for (k, v) in env_vars {
+        // TEMPORARY FALLBACK: honk-box takes data_dir from config, not
+        // HONK_RUNTIME_DIR; relative-path resolution is retained only so
+        // existing HONK_ENV values keep working during the compat window.
         let val = if core == ResolvedCore::Honk && k == "HONK_RUNTIME_DIR" {
             resolve_honk_runtime_dir(work_dir, &v)
         } else {
@@ -516,7 +547,11 @@ pub fn service_validate_config_for_core(
     service_args: &str,
 ) -> Result<(), SupervisorError> {
     if !Path::new(bin_path).is_file() {
-        return Err(SupervisorError::BinaryNotFound(bin_path.to_string()));
+        return Err(SupervisorError::BinaryNotFound(format!(
+            "{} (install bin/{} or set CORE_BIN)",
+            bin_path,
+            core.bin_name()
+        )));
     }
     rustix::fs::access(bin_path, rustix::fs::Access::EXEC_OK).map_err(|e| {
         SupervisorError::ConfigValidationFailed(format!(
@@ -527,47 +562,78 @@ pub fn service_validate_config_for_core(
         ))
     })?;
 
-    if core == ResolvedCore::Honk {
-        let custom_conf = service_args_custom_config_path(service_args)?;
-        let effective_conf = match custom_conf.as_deref() {
-            Some(p) if !p.is_empty() => p,
-            _ => conf_path,
+    // Legacy .dae configs cannot be read by honk-box (JSON only: honk.json,
+    // or legacy shared config.json under compat read); fail preflight with
+    // the migration steps instead of feeding the file to `check` and
+    // surfacing an opaque parse error. A missing per-core file likewise
+    // fails here with the expected name, not inside the core's check.
+    // Note: the legacy config.json fallback is resolved before this point
+    // (Supervisor::new / config load), so a missing effective path here
+    // really means no readable config for this core.
+    let custom_conf = service_args_custom_config_path(service_args)?;
+    let effective_conf = match custom_conf.as_deref() {
+        Some(p) if !p.is_empty() => p,
+        _ => conf_path,
+    };
+    let effective_path = if Path::new(effective_conf).is_relative() && !work_dir.is_empty() {
+        Path::new(work_dir).join(effective_conf)
+    } else {
+        Path::new(effective_conf).to_path_buf()
+    };
+    let legacy_dae_present = !work_dir.is_empty()
+        && Path::new(work_dir)
+            .join(crate::config::LEGACY_HONK_CONFIG_NAME)
+            .exists();
+    if effective_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("dae"))
+        || (core == ResolvedCore::Honk && !effective_path.exists() && legacy_dae_present)
+    {
+        return Err(SupervisorError::ConfigValidationFailed(format!(
+            "honk-box reads JSON config only ({}; legacy shared {} is compat-read when {} \
+             is absent) and cannot read {}; migrate by converting {} to sing-box-style \
+             JSON as {} (shared body + honk-box fragment), then run atpd check (the legacy \
+             file is left untouched for rollback)",
+            crate::config::HONK_CONFIG_NAME,
+            crate::config::LEGACY_SHARED_CONFIG_NAME,
+            crate::config::HONK_CONFIG_NAME,
+            crate::config::LEGACY_HONK_CONFIG_NAME,
+            crate::config::LEGACY_HONK_CONFIG_NAME,
+            crate::config::HONK_CONFIG_NAME
+        )));
+    }
+    if !effective_path.exists() {
+        let other = match core {
+            ResolvedCore::Honk => crate::config::SINGBOX_CONFIG_NAME,
+            ResolvedCore::SingBox => crate::config::HONK_CONFIG_NAME,
         };
-        if effective_conf.is_empty() {
-            return Err(SupervisorError::ConfigValidationFailed(
-                "honk configuration path is empty".to_string(),
-            ));
-        }
-
-        let effective_path = if Path::new(effective_conf).is_relative() && !work_dir.is_empty() {
-            Path::new(work_dir).join(effective_conf)
-        } else {
-            Path::new(effective_conf).to_path_buf()
-        };
-
-        let meta = std::fs::metadata(&effective_path).map_err(|e| {
-            SupervisorError::ConfigValidationFailed(format!(
-                "honk config not accessible ({}): {}",
-                effective_path.display(),
-                e
-            ))
-        })?;
-        if !meta.is_file() || meta.len() == 0 {
-            return Err(SupervisorError::ConfigValidationFailed(format!(
-                "honk config is empty or not a regular file: {}",
-                effective_path.display()
-            )));
-        }
-        std::fs::read_to_string(&effective_path).map_err(|e| {
-            SupervisorError::ConfigValidationFailed(format!(
-                "honk config unreadable or invalid UTF-8 ({}): {}",
-                effective_path.display(),
-                e
-            ))
-        })?;
-        return Ok(());
+        let other_present = !work_dir.is_empty() && Path::new(work_dir).join(other).exists();
+        return Err(SupervisorError::ConfigValidationFailed(format!(
+            "missing {} config: {} (create {} in the data dir: shared body + {} fragment{}; \
+             legacy shared {} is compat-read only when {} is absent)",
+            core.display_name(),
+            effective_path.display(),
+            core.conf_name(),
+            core.display_name(),
+            if other_present {
+                format!(
+                    "; {} exists but is the other core's file and is not read by {}",
+                    other,
+                    core.display_name()
+                )
+            } else {
+                String::new()
+            },
+            crate::config::LEGACY_SHARED_CONFIG_NAME,
+            core.conf_name()
+        )));
     }
 
+    // True preflight for both cores: `<bin> check -D <work> -c <conf>`,
+    // i.e. the run argv with `run` swapped for `check`. The old honk path
+    // only checked file existence/UTF-8 because honk-core had no check
+    // subcommand; honk-box does, so config errors surface here, not after
+    // a startup timeout.
     let mut args = build_service_args_for_core(core, bin_path, work_dir, conf_path, service_args)?;
     if args.len() > 1 {
         args[1] = "check".to_string();
@@ -592,20 +658,39 @@ pub fn service_validate_config_for_core(
             Ok(Some(status)) => {
                 if status.success() {
                     return Ok(());
-                } else {
-                    return Err(SupervisorError::ConfigValidationFailed(format!(
-                        "sing-box check exited with status {}",
-                        status
-                    )));
                 }
+                let detail = child
+                    .wait_with_output()
+                    .map(|out| {
+                        let text = format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        let text = text.trim();
+                        let excerpt: String = text.chars().take(500).collect();
+                        if excerpt.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", excerpt)
+                        }
+                    })
+                    .unwrap_or_default();
+                return Err(SupervisorError::ConfigValidationFailed(format!(
+                    "{} check exited with status {}{}",
+                    core.display_name(),
+                    status,
+                    detail
+                )));
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(SupervisorError::ConfigValidationFailed(
-                        "sing-box check timed out".to_string(),
-                    ));
+                    return Err(SupervisorError::ConfigValidationFailed(format!(
+                        "{} check timed out",
+                        core.display_name()
+                    )));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
