@@ -955,8 +955,8 @@ impl Config {
     ///    with migration warning). `.json` is the shared config and carries
     ///    no core signal.
     /// 3. Binaries in `<data_dir>/bin/`: only honk-box (or legacy honk-core)
-    ///    -> honk-box; only sing-box -> sing-box; both -> sing-box (stable
-    ///    priority, logged; set `CORE_TYPE=honk-box` to switch).
+    ///    -> honk-box; only sing-box -> sing-box; both -> honk-box (original Rust priority;
+    ///    shell mirrors this rule; set `CORE_TYPE=sing-box` to switch).
     /// 4. No binary but a legacy `config.dae` and no shared `config.json`
     ///    -> honk-box (migration warning; preflight then fails visibly).
     /// 5. Nothing found -> sing-box default, logged as a warning fallback.
@@ -1030,11 +1030,11 @@ impl Config {
 
         if honk_present && sing_box_bin {
             return AutoCoreDecision {
-                core: ResolvedCore::SingBox,
+                core: ResolvedCore::Honk,
                 reason: "both sing-box and honk-box binaries installed; auto priority is \
-                         sing-box (set CORE_TYPE=honk-box to use honk-box)"
+                         honk-box (set CORE_TYPE=sing-box to use sing-box)"
                     .to_string(),
-                warning: true,
+                warning: false,
             };
         }
         if honk_present {

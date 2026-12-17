@@ -665,10 +665,10 @@ fn test_core_auto_detection() {
     let cfg_honk = load(&conf_path).expect("honk-box load");
     assert_eq!(cfg_honk.resolved_core(), ResolvedCore::Honk);
 
-    // 4. Both binaries -> sing-box priority (canonical auto rule).
+    // 4. Both binaries -> honk-box priority (canonical auto rule, shell mirrors).
     std::fs::write(bin_dir.join("sing-box"), b"").expect("touch sing-box");
     let cfg_both = load(&conf_path).expect("both cores auto load");
-    assert_eq!(cfg_both.resolved_core(), ResolvedCore::SingBox);
+    assert_eq!(cfg_both.resolved_core(), ResolvedCore::Honk);
 
     // 5. Explicit CORE_TYPE=honk-box overrides the both-installed priority;
     //    the honk alias resolves identically.
