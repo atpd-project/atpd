@@ -262,7 +262,9 @@ fn parse_key_value(spec: &ConfigKeySpec, k: &str, v: &str, cfg: &mut Config) -> 
                         cfg.core.core_type = crate::config::CoreType::Auto;
                     } else if v.eq_ignore_ascii_case("sing-box") {
                         cfg.core.core_type = crate::config::CoreType::SingBox;
-                    } else if v.eq_ignore_ascii_case("honk") {
+                    } else if v.eq_ignore_ascii_case("honk-box") || v.eq_ignore_ascii_case("honk") {
+                        // Canonical value is "honk-box"; "honk" is the
+                        // pre-rename alias kept for existing atp.conf files.
                         cfg.core.core_type = crate::config::CoreType::Honk;
                     } else {
                         return Err(());
@@ -284,25 +286,29 @@ fn parse_key_value(spec: &ConfigKeySpec, k: &str, v: &str, cfg: &mut Config) -> 
                     cfg.core.core_user = user.to_string();
                     cfg.core.core_group = group.to_string();
                 }
-                "SERVICE_ARGS" | "SINGBOX_ARGS" | "HONK_ARGS" => {
+                // HONK_ARGS is the retained pre-rename key; HONKBOX_ARGS is
+                // accepted as its canonical alias (same canonical_name, so
+                // setting both is a duplicate-key error).
+                "SERVICE_ARGS" | "SINGBOX_ARGS" | "HONK_ARGS" | "HONKBOX_ARGS" => {
                     if v.len() >= 256 {
                         return Err(());
                     }
                     match k {
                         "SERVICE_ARGS" => cfg.service.args = v.to_string(),
                         "SINGBOX_ARGS" => cfg.service.singbox_args = v.to_string(),
-                        "HONK_ARGS" => cfg.service.honk_args = v.to_string(),
+                        "HONK_ARGS" | "HONKBOX_ARGS" => cfg.service.honk_args = v.to_string(),
                         _ => unreachable!(),
                     }
                 }
-                "SERVICE_ENV" | "SINGBOX_ENV" | "HONK_ENV" => {
+                // HONK_ENV retained like HONK_ARGS; HONKBOX_ENV is its alias.
+                "SERVICE_ENV" | "SINGBOX_ENV" | "HONK_ENV" | "HONKBOX_ENV" => {
                     if v.len() >= 256 {
                         return Err(());
                     }
                     match k {
                         "SERVICE_ENV" => cfg.service.env = v.to_string(),
                         "SINGBOX_ENV" => cfg.service.singbox_env = v.to_string(),
-                        "HONK_ENV" => cfg.service.honk_env = v.to_string(),
+                        "HONK_ENV" | "HONKBOX_ENV" => cfg.service.honk_env = v.to_string(),
                         _ => unreachable!(),
                     }
                 }

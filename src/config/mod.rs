@@ -39,10 +39,21 @@ pub enum ResolvedCore {
     Honk,
 }
 
+/// Both cores read the same sing-box-style `config.json` maintained in the
+/// data dir; there is no per-core config file anymore. The legacy honk
+/// `config.dae` is only probed to print a migration hint (never parsed,
+/// never deleted by atpd).
+pub const SHARED_CORE_CONFIG_NAME: &str = "config.json";
+pub const LEGACY_HONK_CONFIG_NAME: &str = "config.dae";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoreSpec {
     pub display_name: &'static str,
     pub bin_name: &'static str,
+    /// Pre-rename binary name still accepted during the compat window
+    /// (beta.19 assets still ship `honk-core`); probed only when the
+    /// primary name is absent, and always with a visible warning.
+    pub legacy_bin_name: Option<&'static str>,
     pub conf_name: &'static str,
     pub log_name: &'static str,
     pub pid_name: &'static str,
@@ -56,7 +67,8 @@ pub struct CoreSpec {
 const SINGBOX_SPEC: CoreSpec = CoreSpec {
     display_name: "sing-box",
     bin_name: "sing-box",
-    conf_name: "config.json",
+    legacy_bin_name: None,
+    conf_name: SHARED_CORE_CONFIG_NAME,
     log_name: "sing-box.log",
     pid_name: "sing-box.pid",
     api_label: "Native API",
@@ -67,15 +79,16 @@ const SINGBOX_SPEC: CoreSpec = CoreSpec {
 };
 
 const HONK_SPEC: CoreSpec = CoreSpec {
-    display_name: "honk",
-    bin_name: "honk-core",
-    conf_name: "config.dae",
-    log_name: "honk.log",
-    pid_name: "honk.pid",
+    display_name: "honk-box",
+    bin_name: "honk-box",
+    legacy_bin_name: Some("honk-core"),
+    conf_name: SHARED_CORE_CONFIG_NAME,
+    log_name: "honk-box.log",
+    pid_name: "honk-box.pid",
     api_label: "Clash API",
-    summary_label: "honk:    ",
-    datapath_desc: "honk owns the eBPF datapath",
-    summary_datapath: "honk eBPF datapath",
+    summary_label: "honk-box:",
+    datapath_desc: "honk-box owns the eBPF datapath",
+    summary_datapath: "honk-box eBPF datapath",
     default_api_port: DEFAULT_HONK_API_PORT,
 };
 
@@ -93,6 +106,17 @@ impl ResolvedCore {
 
     pub fn bin_name(self) -> &'static str {
         self.spec().bin_name
+    }
+
+    pub fn legacy_bin_name(self) -> Option<&'static str> {
+        self.spec().legacy_bin_name
+    }
+
+    /// `/proc/<pid>/comm` names accepted for this core. honk-box dual-recognizes
+    /// the pre-rename `honk-core` during the compat window; sing-box only
+    /// accepts its own name (no cross-core comm acceptance).
+    pub fn accepts_comm(self, comm: &str) -> bool {
+        comm == self.spec().bin_name || self.spec().legacy_bin_name == Some(comm)
     }
 
     pub fn default_api_port(self) -> i32 {
@@ -551,316 +575,8 @@ fn apply_core_api_endpoint(
     Ok(())
 }
 
-fn sync_from_singbox_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
-    let conf_path = if !cfg.core.core_config.is_empty() {
-        std::path::PathBuf::from(&cfg.core.core_config)
-    } else {
-        Path::new(&cfg.core.data_dir).join("config.json")
-    };
-    if !conf_path.exists() {
-        return Ok(());
-    }
-
-    let content = std::fs::read_to_string(&conf_path)
-        .map_err(|e| ConfigError::Json(format!("{}: {}", conf_path.display(), e)))?;
-
-    let doc = match crate::utils::json::parse_str(&content) {
-        Ok(v) => v,
-        Err(e) => return Err(ConfigError::Json(e.to_string())),
-    };
-
-    let root = match doc.as_object() {
-        Some(r) => r,
-        None => return Ok(()),
-    };
-
-    let mut api_service = None;
-
-    if let Some(services) = root.get("services").and_then(|v| v.as_array()) {
-        for svc in services {
-            if let Some(svc_obj) = svc.as_object() {
-                if svc_obj.get("type").and_then(|t| t.as_str()) == Some("api") {
-                    api_service = Some(svc_obj);
-                    break;
-                }
-            }
-        }
-    }
-
-    if api_service.is_none() {
-        if let Some(top_api) = root.get("api").and_then(|v| v.as_object()) {
-            api_service = Some(top_api);
-        }
-    }
-
-    if api_service.is_none() {
-        if let Some(exp_api) = root
-            .get("experimental")
-            .and_then(|e| e.get("api"))
-            .and_then(|v| v.as_object())
-        {
-            api_service = Some(exp_api);
-        }
-    }
-
-    if let Some(svc) = api_service {
-        let listen = svc.get("listen").and_then(|v| v.as_str());
-        let explicit_port =
-            match svc.get("listen_port").or_else(|| svc.get("port")) {
-                Some(pv) => Some(pv.as_i64().and_then(|v| i32::try_from(v).ok()).ok_or_else(
-                    || ConfigError::Validation("invalid port type in config.json".to_string()),
-                )?),
-                None => None,
-            };
-        let secret = match svc.get("secret") {
-            Some(sv) => Some(sv.as_str().ok_or_else(|| {
-                ConfigError::Validation("invalid secret type in config.json".to_string())
-            })?),
-            None => None,
-        };
-        apply_core_api_endpoint(cfg, presence, listen, explicit_port, secret, "config.json")?;
-    }
-
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DaeTok {
-    LBrace,
-    RBrace,
-    Newline,
-    Assign,
-    Atom(bool), // quoted
-}
-
-fn lex_dae(src: &str) -> Vec<(DaeTok, String)> {
-    let bytes = src.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Any ASCII whitespace (incl. \x0c): the atom loop below would otherwise make no progress.
-        if b.is_ascii_whitespace() && b != b'\n' {
-            i += 1;
-            continue;
-        }
-        if b == b'\n' || b == b';' {
-            out.push((DaeTok::Newline, String::new()));
-            i += 1;
-            continue;
-        }
-        if b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if b == b'{' {
-            out.push((DaeTok::LBrace, String::new()));
-            i += 1;
-            continue;
-        }
-        if b == b'}' {
-            out.push((DaeTok::RBrace, String::new()));
-            i += 1;
-            continue;
-        }
-        if b == b':' || b == b'=' {
-            out.push((DaeTok::Assign, String::new()));
-            i += 1;
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            let quote = b;
-            i += 1;
-            let mut val = String::new();
-            while i < bytes.len() && bytes[i] != quote {
-                if quote == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                }
-                let ch = src[i..].chars().next().unwrap_or('\0');
-                val.push(ch);
-                i += ch.len_utf8();
-            }
-            if i < bytes.len() && bytes[i] == quote {
-                i += 1;
-            }
-            out.push((DaeTok::Atom(true), val));
-            continue;
-        }
-
-        let start = i;
-        while i < bytes.len() {
-            let c = bytes[i];
-            if c.is_ascii_whitespace() || matches!(c, b'{' | b'}' | b';' | b'#' | b'\'' | b'"') {
-                break;
-            }
-            if c == b'/' && i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
-                break;
-            }
-            // Unspaced `key:value` for the keys we read (values keep host:port intact).
-            if c == b':'
-                && matches!(
-                    &src[start..i],
-                    "external_controller" | "secret" | "enabled" | "listen"
-                )
-            {
-                break;
-            }
-            // Stop at ':' when it acts as key:value separator (not inside host:port or scheme://)
-            if c == b':'
-                && (i + 1 >= bytes.len()
-                    || bytes[i + 1].is_ascii_whitespace()
-                    || matches!(bytes[i + 1], b'\'' | b'"'))
-            {
-                break;
-            }
-            if c == b'=' {
-                break;
-            }
-            i += 1;
-        }
-        if i > start {
-            out.push((DaeTok::Atom(false), src[start..i].to_string()));
-        }
-    }
-    out
-}
-
-#[derive(Debug, Default)]
-struct DaeApiConfig {
-    native_enabled: Option<bool>,
-    native_listen: Option<String>,
-    native_secret: Option<String>,
-    clash_controller: Option<String>,
-    clash_secret: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DaeExpSection {
-    None,
-    NativeApi,
-    ClashApi,
-}
-
-fn extract_dae_api(content: &str) -> DaeApiConfig {
-    let tokens = lex_dae(content);
-    let mut depth: usize = 0;
-    let mut in_experimental = false;
-    let mut section = DaeExpSection::None;
-    let mut out = DaeApiConfig::default();
-    let mut idx = 0;
-
-    while idx < tokens.len() {
-        match &tokens[idx] {
-            (DaeTok::LBrace, _) => {
-                depth += 1;
-                idx += 1;
-            }
-            (DaeTok::RBrace, _) => {
-                if depth == 2 && section != DaeExpSection::None {
-                    section = DaeExpSection::None;
-                } else if depth == 1 && in_experimental {
-                    in_experimental = false;
-                }
-                depth = depth.saturating_sub(1);
-                idx += 1;
-            }
-            (DaeTok::Atom(false), key) => {
-                let mut brace_idx = idx + 1;
-                while matches!(tokens.get(brace_idx), Some((DaeTok::Newline, _))) {
-                    brace_idx += 1;
-                }
-                let next_is_lbrace = matches!(tokens.get(brace_idx), Some((DaeTok::LBrace, _)));
-                if depth == 0 && key == "experimental" && next_is_lbrace {
-                    in_experimental = true;
-                    depth = 1;
-                    idx = brace_idx + 1;
-                    continue;
-                }
-                if depth == 1 && in_experimental && next_is_lbrace {
-                    if key == "native_api" {
-                        section = DaeExpSection::NativeApi;
-                        depth = 2;
-                        idx = brace_idx + 1;
-                        continue;
-                    }
-                    if key == "clash_api" {
-                        section = DaeExpSection::ClashApi;
-                        depth = 2;
-                        idx = brace_idx + 1;
-                        continue;
-                    }
-                }
-                if depth == 2 && section != DaeExpSection::None {
-                    let is_target_key = match section {
-                        DaeExpSection::NativeApi => {
-                            matches!(key.as_str(), "enabled" | "listen" | "secret")
-                        }
-                        DaeExpSection::ClashApi => {
-                            matches!(key.as_str(), "external_controller" | "secret")
-                        }
-                        DaeExpSection::None => false,
-                    };
-                    if is_target_key {
-                        let mut val_idx = idx + 1;
-                        while matches!(tokens.get(val_idx), Some((DaeTok::Assign, _))) {
-                            val_idx += 1;
-                        }
-                        if let Some((DaeTok::Atom(_), val)) = tokens.get(val_idx) {
-                            match (section, key.as_str()) {
-                                (DaeExpSection::NativeApi, "enabled") => {
-                                    if val.eq_ignore_ascii_case("true") {
-                                        out.native_enabled = Some(true);
-                                    } else if val.eq_ignore_ascii_case("false") {
-                                        out.native_enabled = Some(false);
-                                    }
-                                }
-                                (DaeExpSection::NativeApi, "listen") => {
-                                    out.native_listen = Some(val.clone());
-                                }
-                                (DaeExpSection::NativeApi, "secret") => {
-                                    out.native_secret = Some(val.clone());
-                                }
-                                (DaeExpSection::ClashApi, "external_controller") => {
-                                    out.clash_controller = Some(val.clone());
-                                }
-                                (DaeExpSection::ClashApi, "secret") => {
-                                    out.clash_secret = Some(val.clone());
-                                }
-                                _ => {}
-                            }
-                            idx = val_idx + 1;
-                            continue;
-                        }
-                    }
-                }
-                idx += 1;
-            }
-            _ => idx += 1,
-        }
-    }
-
-    out
-}
-
-fn sync_from_honk_dae(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
-    let conf_path = if !cfg.core.core_config.is_empty() {
+fn shared_config_path(cfg: &Config) -> std::path::PathBuf {
+    if !cfg.core.core_config.is_empty() {
         std::path::PathBuf::from(&cfg.core.core_config)
     } else {
         let base_dir = if cfg.core.data_dir.is_empty() {
@@ -868,101 +584,495 @@ fn sync_from_honk_dae(cfg: &mut Config, presence: &ConfigPresence) -> Result<(),
         } else {
             &cfg.core.data_dir
         };
-        Path::new(base_dir).join("config.dae")
+        Path::new(base_dir).join(SHARED_CORE_CONFIG_NAME)
+    }
+}
+
+fn is_legacy_dae_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("dae"))
+}
+
+/// Read and parse the shared `config.json`. Returns `None` when the file is
+/// absent or when `CORE_CONFIG` still points at a legacy `.dae` file (the
+/// caller then applies defaults; preflight reports the migration error).
+fn read_shared_config_json(
+    cfg: &Config,
+) -> Result<Option<crate::utils::json::JsonValue>, ConfigError> {
+    let conf_path = shared_config_path(cfg);
+    if is_legacy_dae_path(&conf_path) || !conf_path.exists() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(&conf_path)
+        .map_err(|e| ConfigError::Json(format!("{}: {}", conf_path.display(), e)))?;
+    let doc = crate::utils::json::parse_str(&content)
+        .map_err(|e| ConfigError::Json(format!("{}: {}", conf_path.display(), e)))?;
+    Ok(Some(doc))
+}
+
+fn json_opt_str<'a>(
+    obj: &'a crate::utils::json::JsonValue,
+    key: &str,
+    source: &str,
+) -> Result<Option<&'a str>, ConfigError> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| ConfigError::Validation(format!("invalid {} type in {}", key, source))),
+    }
+}
+
+fn json_opt_bool(
+    obj: &crate::utils::json::JsonValue,
+    key: &str,
+    source: &str,
+) -> Result<Option<bool>, ConfigError> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| ConfigError::Validation(format!("invalid {} type in {}", key, source))),
+    }
+}
+
+/// sing-box-only fields in the shared config that honk-box silently ignores
+/// (or, for `services[].listen_port`, rejects) instead of erroring, per the
+/// sing-box-alignment review. Returned as dotted paths for a visible warning
+/// when honk-box is the active core; the shared-config whitelist is the
+/// intersection both cores honor, everything listed here must move to a
+/// per-core fragment or be dropped before switching cores.
+pub fn honk_ignored_shared_fields(root: &crate::utils::json::JsonValue) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let mut push = |name: &'static str| {
+        if !out.contains(&name) {
+            out.push(name);
+        }
     };
-    if !conf_path.exists() {
+    // Explicitly parsed-and-dropped top-level keys in honk-box.
+    for key in ["ntp", "certificate", "network_namespaces"] {
+        if root.get(key).is_some() {
+            push(match key {
+                "ntp" => "ntp",
+                "certificate" => "certificate",
+                _ => "network_namespaces",
+            });
+        }
+    }
+    if let Some(route) = root.get("route") {
+        if route.get("default_domain_resolver").is_some() {
+            push("route.default_domain_resolver");
+        }
+        if route.get("default_network_strategy").is_some() {
+            push("route.default_network_strategy");
+        }
+        if let Some(rules) = route.get("rules").and_then(|v| v.as_array()) {
+            for rule in rules {
+                // Action-only rules are dropped whole by honk-box.
+                if let Some(action) = rule.get("action").and_then(|v| v.as_str()) {
+                    if matches!(action, "sniff" | "resolve" | "hijack-dns" | "route-options") {
+                        push("route.rules[].action (action-only rule dropped)");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(dns) = root.get("dns") {
+        if dns.get("reverse_mapping").is_some() {
+            push("dns.reverse_mapping");
+        }
+        if dns.get("independent_cache").is_some() {
+            push("dns.independent_cache");
+        }
+    }
+    if let Some(cache) = root.get("experimental").and_then(|e| e.get("cache_file")) {
+        for (key, name) in [
+            ("path", "experimental.cache_file.path"),
+            ("cache_id", "experimental.cache_file.cache_id"),
+            ("store_fakeip", "experimental.cache_file.store_fakeip"),
+        ] {
+            if cache.get(key).is_some() {
+                push(name);
+            }
+        }
+    }
+    if let Some(inbounds) = root.get("inbounds").and_then(|v| v.as_array()) {
+        for inbound in inbounds {
+            // sing-box ebpf inbound nests local{}/shared{}; honk-box reads the
+            // entry as its GlobalConfig carrier and ignores both objects.
+            if inbound.get("type").and_then(|v| v.as_str()) == Some("ebpf")
+                && (inbound.get("local").is_some() || inbound.get("shared").is_some())
+            {
+                push("inbounds[ebpf].local/shared");
+            }
+        }
+    }
+    if let Some(services) = root.get("services").and_then(|v| v.as_array()) {
+        for svc in services {
+            let ty = svc.get("type").and_then(|v| v.as_str());
+            // sing-box splits listen/listen_port; honk-box native_api merges
+            // them into listen="ip:port" and rejects listen_port outright.
+            if matches!(ty, Some("api") | Some("native_api")) && svc.get("listen_port").is_some() {
+                push("services[api].listen_port");
+            }
+        }
+    }
+    out
+}
+
+fn sync_from_singbox_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
+    let Some(doc) = read_shared_config_json(cfg)? else {
+        return Ok(());
+    };
+    let Some(root) = doc.as_object() else {
+        return Ok(());
+    };
+
+    let mut api_service = None;
+    if let Some(services) = root.get("services").and_then(|v| v.as_array()) {
+        for svc in services {
+            if svc.get("type").and_then(|t| t.as_str()) == Some("api") {
+                api_service = Some(svc);
+                break;
+            }
+        }
+    }
+    // TEMPORARY FALLBACK: top-level `api` / `experimental.api` are not
+    // sing-box schema; kept only so pre-services configs still sync.
+    if api_service.is_none() {
+        api_service = root.get("api").filter(|v| v.as_object().is_some());
+    }
+    if api_service.is_none() {
+        api_service = root
+            .get("experimental")
+            .and_then(|e| e.get("api"))
+            .filter(|v| v.as_object().is_some());
+    }
+
+    if let Some(svc) = api_service {
+        // sing-box form: listen is a bare IP, the port is listen_port.
+        // TEMPORARY FALLBACK: a merged listen="ip:port" (honk-box form) is
+        // also accepted here via apply_core_api_endpoint; sing-box itself
+        // would not accept that entry, so do not rely on it in shared config.
+        let listen = json_opt_str(svc, "listen", SHARED_CORE_CONFIG_NAME)?;
+        let explicit_port =
+            match svc.get("listen_port").or_else(|| svc.get("port")) {
+                Some(pv) => Some(pv.as_i64().and_then(|v| i32::try_from(v).ok()).ok_or_else(
+                    || ConfigError::Validation("invalid port type in config.json".to_string()),
+                )?),
+                None => None,
+            };
+        let secret = json_opt_str(svc, "secret", SHARED_CORE_CONFIG_NAME)?;
+        apply_core_api_endpoint(
+            cfg,
+            presence,
+            listen,
+            explicit_port,
+            secret,
+            SHARED_CORE_CONFIG_NAME,
+        )?;
+    }
+    Ok(())
+}
+
+struct HonkApiEndpoint {
+    listen: Option<String>,
+    secret: Option<String>,
+}
+
+fn honk_endpoint_from(
+    obj: &crate::utils::json::JsonValue,
+    listen_key: &str,
+    source: &str,
+) -> Result<HonkApiEndpoint, ConfigError> {
+    Ok(HonkApiEndpoint {
+        listen: json_opt_str(obj, listen_key, source)?.map(str::to_string),
+        secret: json_opt_str(obj, "secret", source)?.map(str::to_string),
+    })
+}
+
+/// Extract the honk-box control API endpoint from the shared `config.json`.
+///
+/// Semantic differences vs sing-box (alignment review §2.6): honk-box
+/// `experimental.native_api.listen` and `services[api].listen` are merged
+/// `"ip:port"` strings, while sing-box `services[api]` splits
+/// `listen`/`listen_port`. A services entry carrying `listen_port` is
+/// therefore the sing-box entry in the shared file and is NOT a honk-box
+/// endpoint (honk-box would reject it); only merged-listen entries count.
+///
+/// Precedence, highest first: native_api `enabled:true`, honk-form
+/// services[api|native_api], clash_api `external_controller`, native_api
+/// present with enabled unset, then default Native 9080. This preserves the
+/// old .dae rule that a clash-only config selects Clash while an explicit
+/// native_api selects Native.
+fn sync_from_honk_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
+    let Some(doc) = read_shared_config_json(cfg)? else {
         cfg.core.honk_api_kind = HonkApiKind::Native;
         if !presence.api_port {
             cfg.api.port = HonkApiKind::Native.default_port();
         }
         return Ok(());
-    }
-
-    let content = std::fs::read_to_string(&conf_path)
-        .map_err(|e| ConfigError::Validation(format!("{}: {}", conf_path.display(), e)))?;
-
-    let dae = extract_dae_api(&content);
-    let has_clash_controller = dae
-        .clash_controller
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    let api_kind = if dae.native_enabled == Some(true) || !has_clash_controller {
-        HonkApiKind::Native
-    } else {
-        HonkApiKind::Clash
+    };
+    let Some(root) = doc.as_object() else {
+        cfg.core.honk_api_kind = HonkApiKind::Native;
+        if !presence.api_port {
+            cfg.api.port = HonkApiKind::Native.default_port();
+        }
+        return Ok(());
     };
 
-    cfg.core.honk_api_kind = api_kind;
-    if !presence.api_port {
-        cfg.api.port = api_kind.default_port();
+    let ignored = honk_ignored_shared_fields(root);
+    if !ignored.is_empty() {
+        crate::log_warn!(
+            "honk-box: shared {} contains sing-box-only field(s) honk-box silently ignores/rejects: {}; \
+             they take effect only under sing-box (move them to a per-core fragment or drop them)",
+            SHARED_CORE_CONFIG_NAME,
+            ignored.join(", ")
+        );
     }
 
-    match api_kind {
-        HonkApiKind::Native => {
-            if dae.native_enabled != Some(false) {
-                apply_core_api_endpoint(
-                    cfg,
-                    presence,
-                    dae.native_listen.as_deref(),
-                    None,
-                    dae.native_secret.as_deref(),
-                    "config.dae",
-                )?;
+    let experimental = root.get("experimental");
+    let native_api = experimental.and_then(|e| e.get("native_api"));
+    let clash_api = experimental.and_then(|e| e.get("clash_api"));
+
+    let native_enabled = match native_api {
+        Some(obj) => json_opt_bool(obj, "enabled", "config.json experimental.native_api")?,
+        None => None,
+    };
+
+    let mut service_endpoint = None;
+    if let Some(services) = root.get("services").and_then(|v| v.as_array()) {
+        for svc in services {
+            let ty = svc.get("type").and_then(|v| v.as_str());
+            if !matches!(ty, Some("api") | Some("native_api")) {
+                continue;
             }
-        }
-        HonkApiKind::Clash => {
-            apply_core_api_endpoint(
-                cfg,
-                presence,
-                dae.clash_controller.as_deref(),
-                None,
-                dae.clash_secret.as_deref(),
-                "config.dae",
-            )?;
+            if svc.get("listen_port").is_some() {
+                continue; // sing-box-form entry; see doc comment above.
+            }
+            if json_opt_bool(svc, "enabled", "config.json services[api]")? == Some(false) {
+                continue;
+            }
+            service_endpoint = Some(honk_endpoint_from(
+                svc,
+                "listen",
+                "config.json services[api]",
+            )?);
+            break;
         }
     }
 
+    let clash_endpoint = match clash_api {
+        Some(obj) => {
+            let ep = honk_endpoint_from(
+                obj,
+                "external_controller",
+                "config.json experimental.clash_api",
+            )?;
+            ep.listen
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                .then_some(ep)
+        }
+        None => None,
+    };
+
+    let (kind, endpoint, source) = if native_enabled == Some(true) {
+        (
+            HonkApiKind::Native,
+            Some(honk_endpoint_from(
+                native_api.expect("enabled checked"),
+                "listen",
+                "config.json experimental.native_api",
+            )?),
+            "config.json experimental.native_api",
+        )
+    } else if let Some(ep) = service_endpoint {
+        // TEMPORARY FALLBACK: honk-box rewrites services[api] into
+        // native_api with enabled defaulting true; if that conversion is
+        // dropped upstream, this branch must go with it.
+        (HonkApiKind::Native, Some(ep), "config.json services[api]")
+    } else if let Some(ep) = clash_endpoint {
+        (
+            HonkApiKind::Clash,
+            Some(ep),
+            "config.json experimental.clash_api",
+        )
+    } else if let Some(obj) = native_api.filter(|_| native_enabled != Some(false)) {
+        (
+            HonkApiKind::Native,
+            Some(honk_endpoint_from(
+                obj,
+                "listen",
+                "config.json experimental.native_api",
+            )?),
+            "config.json experimental.native_api",
+        )
+    } else {
+        // TEMPORARY FALLBACK: no API section at all (or native_api disabled
+        // with no clash_api) assumes the honk-box Native default 9080, as
+        // the old .dae sync did; health checks fail visibly if it is off.
+        (HonkApiKind::Native, None, SHARED_CORE_CONFIG_NAME)
+    };
+
+    cfg.core.honk_api_kind = kind;
+    if !presence.api_port {
+        cfg.api.port = kind.default_port();
+    }
+    if let Some(ep) = endpoint {
+        apply_core_api_endpoint(
+            cfg,
+            presence,
+            ep.listen.as_deref(),
+            None,
+            ep.secret.as_deref(),
+            source,
+        )?;
+    }
     Ok(())
 }
 
+/// Outcome of `CORE_TYPE=auto` selection, with the reason for the log line.
+/// This is the single canonical auto rule; the KSU shell scripts must mirror
+/// it exactly instead of re-deriving their own (they previously diverged:
+/// Rust picked honk while shell picked sing-box with both cores installed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoCoreDecision {
+    pub core: ResolvedCore,
+    pub reason: String,
+    /// True when the choice is a fallback the user should see (both cores
+    /// installed, legacy names, or nothing installed), never silent.
+    pub warning: bool,
+}
+
 impl Config {
-    fn compute_auto_core(&self) -> ResolvedCore {
+    /// Canonical `CORE_TYPE=auto` rule. Probe order:
+    /// 1. `CORE_BIN` override name: `honk-box`/`honk-core`/`honk*` -> honk-box,
+    ///    `sing-box*` -> sing-box. An unrecognized name falls through.
+    /// 2. `CORE_CONFIG` override ending in `.dae` -> honk-box (legacy hint,
+    ///    with migration warning). `.json` is the shared config and carries
+    ///    no core signal.
+    /// 3. Binaries in `<data_dir>/bin/`: only honk-box (or legacy honk-core)
+    ///    -> honk-box; only sing-box -> sing-box; both -> sing-box (stable
+    ///    priority, logged; set `CORE_TYPE=honk-box` to switch).
+    /// 4. No binary but a legacy `config.dae` and no shared `config.json`
+    ///    -> honk-box (migration warning; preflight then fails visibly).
+    /// 5. Nothing found -> sing-box default, logged as a warning fallback.
+    ///
+    /// `config.json` presence never distinguishes cores: both read it.
+    fn compute_auto_core(&self) -> AutoCoreDecision {
         let base_dir = if self.core.data_dir.is_empty() {
             "."
         } else {
             &self.core.data_dir
         };
         let base = Path::new(base_dir);
-        // CORE_BIN/CORE_CONFIG overrides replace the data_dir probes; they are judged by name.
-        let (honk_bin, sb_bin) = if self.core.core_bin.is_empty() {
-            (
-                base.join("bin").join("honk-core").exists(),
-                base.join("bin").join("sing-box").exists(),
-            )
-        } else {
+
+        if !self.core.core_bin.is_empty() {
             let name = Path::new(&self.core.core_bin)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
-            (name.contains("honk"), name.contains("sing-box"))
-        };
-        let (dae_conf, sb_conf) = if self.core.core_config.is_empty() {
-            (
-                base.join("config.dae").exists(),
-                base.join("config.json").exists(),
-            )
-        } else {
-            let ext = Path::new(&self.core.core_config).extension();
-            (
-                ext.is_some_and(|e| e.eq_ignore_ascii_case("dae")),
-                ext.is_some_and(|e| e.eq_ignore_ascii_case("json")),
-            )
-        };
+            if name.contains("honk-box") {
+                return AutoCoreDecision {
+                    core: ResolvedCore::Honk,
+                    reason: format!("CORE_BIN={} names honk-box", self.core.core_bin),
+                    warning: false,
+                };
+            }
+            if name.contains("honk-core") {
+                return AutoCoreDecision {
+                    core: ResolvedCore::Honk,
+                    reason: format!(
+                        "CORE_BIN={} uses legacy name honk-core; rename it to honk-box",
+                        self.core.core_bin
+                    ),
+                    warning: true,
+                };
+            }
+            if name.contains("sing-box") {
+                return AutoCoreDecision {
+                    core: ResolvedCore::SingBox,
+                    reason: format!("CORE_BIN={} names sing-box", self.core.core_bin),
+                    warning: false,
+                };
+            }
+            if name.contains("honk") {
+                return AutoCoreDecision {
+                    core: ResolvedCore::Honk,
+                    reason: format!("CORE_BIN={} names honk", self.core.core_bin),
+                    warning: false,
+                };
+            }
+        }
 
-        if (honk_bin && (dae_conf || !sb_bin)) || (dae_conf && !sb_bin && !sb_conf) {
-            ResolvedCore::Honk
-        } else {
-            ResolvedCore::SingBox
+        if !self.core.core_config.is_empty()
+            && is_legacy_dae_path(Path::new(&self.core.core_config))
+        {
+            return AutoCoreDecision {
+                core: ResolvedCore::Honk,
+                reason: format!(
+                    "CORE_CONFIG={} is a legacy .dae config; migrate it to the shared {}",
+                    self.core.core_config, SHARED_CORE_CONFIG_NAME
+                ),
+                warning: true,
+            };
+        }
+
+        let honk_box_bin = base.join("bin").join("honk-box").exists();
+        let legacy_honk_bin = base.join("bin").join("honk-core").exists();
+        let sing_box_bin = base.join("bin").join("sing-box").exists();
+        let honk_present = honk_box_bin || legacy_honk_bin;
+        let legacy_dae = base.join(LEGACY_HONK_CONFIG_NAME).exists();
+        let shared_json = base.join(SHARED_CORE_CONFIG_NAME).exists();
+
+        if honk_present && sing_box_bin {
+            return AutoCoreDecision {
+                core: ResolvedCore::SingBox,
+                reason: "both sing-box and honk-box binaries installed; auto priority is \
+                         sing-box (set CORE_TYPE=honk-box to use honk-box)"
+                    .to_string(),
+                warning: true,
+            };
+        }
+        if honk_present {
+            let legacy_only = !honk_box_bin && legacy_honk_bin;
+            return AutoCoreDecision {
+                core: ResolvedCore::Honk,
+                reason: if legacy_only {
+                    "only legacy bin/honk-core installed; rename it to bin/honk-box".to_string()
+                } else {
+                    "only bin/honk-box installed".to_string()
+                },
+                warning: legacy_only || (legacy_dae && !shared_json),
+            };
+        }
+        if sing_box_bin {
+            return AutoCoreDecision {
+                core: ResolvedCore::SingBox,
+                reason: "only bin/sing-box installed".to_string(),
+                warning: legacy_dae && !shared_json,
+            };
+        }
+        if legacy_dae && !shared_json {
+            return AutoCoreDecision {
+                core: ResolvedCore::Honk,
+                reason: format!(
+                    "no core binary installed but legacy {} found; install bin/honk-box and \
+                     migrate {} to the shared {}",
+                    LEGACY_HONK_CONFIG_NAME, LEGACY_HONK_CONFIG_NAME, SHARED_CORE_CONFIG_NAME
+                ),
+                warning: true,
+            };
+        }
+        AutoCoreDecision {
+            core: ResolvedCore::SingBox,
+            reason: "no core binary found in bin/; falling back to sing-box \
+                     (install bin/sing-box or bin/honk-box, or set CORE_TYPE explicitly)"
+                .to_string(),
+            warning: true,
         }
     }
 
@@ -973,7 +1083,7 @@ impl Config {
             CoreType::Honk => ResolvedCore::Honk,
             CoreType::Auto => self
                 .auto_resolved_core
-                .unwrap_or_else(|| self.compute_auto_core()),
+                .unwrap_or_else(|| self.compute_auto_core().core),
         }
     }
 
@@ -997,7 +1107,7 @@ impl Config {
         }
     }
 
-    /// Active control API dialect for `honk` (`Native` `/api/v1/*` or `Clash` REST).
+    /// Active control API dialect for `honk-box` (`Native` `/api/v1/*` or `Clash` REST).
     pub fn honk_api_kind(&self) -> HonkApiKind {
         self.core.honk_api_kind
     }
@@ -1005,11 +1115,26 @@ impl Config {
     fn finalize_loaded(&mut self, presence: &ConfigPresence) -> Result<(), ConfigError> {
         apply_run_dir_defaults(self)?;
         if self.core.core_type == CoreType::Auto {
-            self.auto_resolved_core = Some(self.compute_auto_core());
+            let decision = self.compute_auto_core();
+            self.auto_resolved_core = Some(decision.core);
+            if decision.warning {
+                crate::log_warn!(
+                    "CORE_TYPE=auto: selected {}: {}",
+                    decision.core.display_name(),
+                    decision.reason
+                );
+            } else {
+                crate::log_info!(
+                    "CORE_TYPE=auto: selected {}: {}",
+                    decision.core.display_name(),
+                    decision.reason
+                );
+            }
         }
         match self.resolved_core() {
             ResolvedCore::Honk => {
-                sync_from_honk_dae(self, presence)?;
+                self.warn_legacy_honk_layout();
+                sync_from_honk_json(self, presence)?;
             }
             ResolvedCore::SingBox => {
                 sync_from_singbox_json(self, presence)?;
@@ -1017,6 +1142,47 @@ impl Config {
         }
         validator::config_validate_values(self)?;
         Ok(())
+    }
+
+    /// Visible migration hints for pre-rename honk layouts. Old files are
+    /// never deleted or rewritten here: they are the live-switch rollback
+    /// landing spot until the user migrates them.
+    fn warn_legacy_honk_layout(&self) {
+        let base_dir = if self.core.data_dir.is_empty() {
+            "."
+        } else {
+            &self.core.data_dir
+        };
+        let base = Path::new(base_dir);
+        if self.core.core_bin.is_empty() {
+            if !base.join("bin").join("honk-box").exists()
+                && base.join("bin").join("honk-core").exists()
+            {
+                crate::log_warn!(
+                    "honk-box: using legacy binary bin/honk-core; rename it to bin/honk-box \
+                     (honk-core is accepted only during the compat window)"
+                );
+            }
+        } else if Path::new(&self.core.core_bin)
+            .file_name()
+            .is_some_and(|n| n == "honk-core")
+        {
+            crate::log_warn!(
+                "honk-box: CORE_BIN={} uses legacy name honk-core; rename it to honk-box",
+                self.core.core_bin
+            );
+        }
+        if !shared_config_path(self).exists() && base.join(LEGACY_HONK_CONFIG_NAME).exists() {
+            crate::log_warn!(
+                "honk-box: {} not found but legacy {} exists; honk-box reads the shared \
+                 sing-box-style {} only, migrate {} to {} (the old file is left untouched)",
+                SHARED_CORE_CONFIG_NAME,
+                LEGACY_HONK_CONFIG_NAME,
+                SHARED_CORE_CONFIG_NAME,
+                LEGACY_HONK_CONFIG_NAME,
+                SHARED_CORE_CONFIG_NAME
+            );
+        }
     }
 
     fn load_inner(path_ref: &Path, require_exists: bool) -> Result<Self, ConfigError> {

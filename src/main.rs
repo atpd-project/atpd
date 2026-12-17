@@ -44,9 +44,12 @@ fn preflight_startup(config: &Config) -> i32 {
         core_name, supervisor.bin_path, supervisor.conf_path
     );
 
-    if supervisor.validate_config().is_err() {
+    if let Err(e) = supervisor.validate_config() {
         println!("{} configuration check: FAIL", core_name);
-        eprintln!("Error: {} configuration validation failed", core_name);
+        eprintln!(
+            "Error: {} configuration validation failed: {}",
+            core_name, e
+        );
         return 1;
     }
 

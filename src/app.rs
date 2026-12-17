@@ -1311,11 +1311,11 @@ mod tests {
             .runtime_state_transition(RuntimeState::Running)
             .expect("running");
 
-        // Switch to honk when honk-core and config.dae are missing -> prevalidation must fail
+        // Switch to honk-box when bin/honk-box and config.json are missing -> prevalidation must fail
         // cleanly without changing active config or supervisor core.
         fs::write(
             &cfg_path,
-            format!("DATA_DIR={}\nCORE_TYPE=honk\n", dir.display()),
+            format!("DATA_DIR={}\nCORE_TYPE=honk-box\n", dir.display()),
         )
         .expect("write conf");
         app.process_config_reload();
@@ -1389,8 +1389,12 @@ mod tests {
         .expect("write mock sing-box");
         fs::set_permissions(&sb_bin, fs::Permissions::from_mode(0o755)).expect("chmod sb");
 
-        let honk_bin = bin_dir.join("honk-core");
-        fs::write(&honk_bin, "#!/bin/sh\nwhile true; do sleep 1; done\n").expect("write mock honk");
+        let honk_bin = bin_dir.join("honk-box");
+        fs::write(
+            &honk_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"check\" ]; then exit 0; fi\nwhile true; do sleep 1; done\n",
+        )
+        .expect("write mock honk-box");
         fs::set_permissions(&honk_bin, fs::Permissions::from_mode(0o755)).expect("chmod honk");
 
         let (sb_port, sb_stop, sb_srv) =
@@ -1398,22 +1402,16 @@ mod tests {
         let (honk_port, honk_stop, honk_srv) =
             spawn_mock_api_server(br#"{"version":"honk 0.1.0"}"#, "application/json");
 
+        // One shared config.json both cores read: sing-box services[api]
+        // (listen + listen_port) plus honk-box experimental.clash_api.
         fs::write(
             dir.join("config.json"),
             format!(
-                "{{\"services\":[{{\"type\":\"api\",\"listen\":\"127.0.0.1\",\"listen_port\":{}}}]}}\n",
-                sb_port
+                "{{\"services\":[{{\"type\":\"api\",\"listen\":\"127.0.0.1\",\"listen_port\":{}}}],\"experimental\":{{\"clash_api\":{{\"external_controller\":\"127.0.0.1:{}\"}}}}}}\n",
+                sb_port, honk_port
             ),
         )
-        .expect("write config.json");
-        fs::write(
-            dir.join("config.dae"),
-            format!(
-                "experimental {{ clash_api {{ external_controller: '127.0.0.1:{}' }} }}\n",
-                honk_port
-            ),
-        )
-        .expect("write config.dae");
+        .expect("write shared config.json");
 
         let fail_sb_run = dir.join("fail_sb_run");
         let cfg_path = dir.join("atp.conf");
@@ -1448,11 +1446,11 @@ mod tests {
         assert!(dir.join("run/sing-box.pid").exists());
 
         // 1. Live switch SingBox -> Honk
-        write_conf("honk", "");
+        write_conf("honk-box", "");
         app.process_config_reload();
         assert_eq!(app.supervisor.core, ResolvedCore::Honk);
         assert_eq!(app.config.api.port, honk_port as i32);
-        assert!(dir.join("run/honk.pid").exists());
+        assert!(dir.join("run/honk-box.pid").exists());
         assert!(!dir.join("run/sing-box.pid").exists());
 
         // 2. Failed switch Honk -> SingBox (runtime exit) rolls back to Honk
@@ -1464,7 +1462,7 @@ mod tests {
         app.process_config_reload();
         assert_eq!(app.supervisor.core, ResolvedCore::Honk);
         assert_eq!(app.config.resolved_core(), ResolvedCore::Honk);
-        assert!(dir.join("run/honk.pid").exists());
+        assert!(dir.join("run/honk-box.pid").exists());
 
         // 3. Live switch Honk -> SingBox succeeds once sing-box starts cleanly
         let _ = fs::remove_file(&fail_sb_run);
@@ -1473,7 +1471,7 @@ mod tests {
         assert_eq!(app.supervisor.core, ResolvedCore::SingBox);
         assert_eq!(app.config.api.port, sb_port as i32);
         assert!(dir.join("run/sing-box.pid").exists());
-        assert!(!dir.join("run/honk.pid").exists());
+        assert!(!dir.join("run/honk-box.pid").exists());
 
         app.teardown();
         sb_stop.store(true, Ordering::Relaxed);
@@ -1498,7 +1496,7 @@ mod tests {
         snap.vpn.iface[..7].copy_from_slice(b"ipsec41");
         assert_eq!(
             format_ksu_description(&snap),
-            "🟢 honk (healthy) | 41 MB | Google VPN (ipsec41)"
+            "🟢 honk-box (healthy) | 41 MB | Google VPN (ipsec41)"
         );
 
         snap.core_type = ResolvedCore::SingBox;
@@ -1535,20 +1533,20 @@ mod tests {
         sync.sync_snapshot(&snap, t0, true);
         let body = fs::read_to_string(&prop).unwrap();
         assert!(body.contains("id=atp-core-switcher\n"));
-        assert!(body.contains("description=🟢 honk (healthy) | 40 MB\n"));
+        assert!(body.contains("description=🟢 honk-box (healthy) | 40 MB\n"));
 
         // Memory-only change within throttle window should not rewrite immediately.
         snap.singbox_rss_kb = 45_056;
         sync.sync_snapshot(&snap, t0 + Duration::from_secs(10), false);
         assert!(fs::read_to_string(&prop)
             .unwrap()
-            .contains("description=🟢 honk (healthy) | 40 MB\n"));
+            .contains("description=🟢 honk-box (healthy) | 40 MB\n"));
 
         // Memory-only change after throttle interval updates description.
         sync.sync_snapshot(&snap, t0 + KSU_MEM_SYNC_INTERVAL, false);
         assert!(fs::read_to_string(&prop)
             .unwrap()
-            .contains("description=🟢 honk (healthy) | 44 MB\n"));
+            .contains("description=🟢 honk-box (healthy) | 44 MB\n"));
 
         // Core switch writes immediately even inside throttle window.
         snap.core_type = ResolvedCore::SingBox;

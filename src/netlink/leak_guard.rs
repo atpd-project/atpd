@@ -454,10 +454,10 @@ fn guard_from_config_file(conf_path: &str) -> io::Result<Option<Ipv6LeakGuard>> 
     Ok(guard)
 }
 
-/// Default IPv6 WebRTC leak guard for `honk` eBPF datapath.
+/// Default IPv6 WebRTC leak guard for `honk-box` eBPF datapath.
 ///
 /// Blocks public IPv6 default-route socket probes from Android apps (`uid >= 10000`)
-/// while allowing `honk-core` (`uid 0`), Tailscale ULA (`fc00::/7`), link-local,
+/// while allowing `honk-box` (`uid 0`), Tailscale ULA (`fc00::/7`), link-local,
 /// and multicast destinations.
 pub fn honk_ipv6_leak_guard() -> Ipv6LeakGuard {
     Ipv6LeakGuard {
@@ -486,7 +486,9 @@ fn guard_for_core(
     }
 }
 
-/// Applies IPv6 leak guard for the active core (`sing-box` `config.json` or `honk` `config.dae`).
+/// Applies IPv6 leak guard for the active core (both read the shared `config.json`;
+/// honk-box keeps its fixed guard because its ebpf entry is a GlobalConfig carrier,
+/// not sing-box's nested `local{}` form the JSON derivation reads).
 pub fn apply_ipv6_leak_guard_for_core(
     core: crate::config::ResolvedCore,
     conf_path: &str,
@@ -734,7 +736,11 @@ mod tests {
     #[test]
     fn test_honk_ipv6_leak_guard() {
         assert_eq!(
-            guard_for_core(crate::config::ResolvedCore::Honk, "/nonexistent/config.dae").unwrap(),
+            guard_for_core(
+                crate::config::ResolvedCore::Honk,
+                "/nonexistent/config.json"
+            )
+            .unwrap(),
             None
         );
         let guard = honk_ipv6_leak_guard();

@@ -872,132 +872,153 @@ fn test_supervisor_new_honk_paths() {
 
     let sup = Supervisor::new(&cfg).expect("create honk supervisor");
     assert_eq!(sup.core, ResolvedCore::Honk);
-    assert_eq!(sup.bin_path, "/data/adb/atp/bin/honk-core");
-    assert_eq!(sup.conf_path, "/data/adb/atp/config.dae");
-    assert_eq!(sup.log_path, "/data/adb/atp/honk.log");
-    assert_eq!(sup.pid_path, "/data/adb/atp/run/honk.pid");
+    assert_eq!(sup.bin_path, "/data/adb/atp/bin/honk-box");
+    // Both cores read the same shared config.json.
+    assert_eq!(sup.conf_path, "/data/adb/atp/config.json");
+    assert_eq!(sup.log_path, "/data/adb/atp/honk-box.log");
+    assert_eq!(sup.pid_path, "/data/adb/atp/run/honk-box.pid");
+}
+
+#[test]
+fn test_supervisor_honk_legacy_bin_fallback_and_preference() {
+    let env = TestEnv::new("");
+    let mut cfg = env.config.clone();
+    cfg.core.core_type = CoreType::Honk;
+
+    // Only legacy honk-core present -> used (dual-name compat).
+    std::fs::write(env.dir.join("bin/honk-core"), b"").unwrap();
+    let sup = Supervisor::new(&cfg).expect("legacy honk supervisor");
+    assert_eq!(
+        sup.bin_path,
+        env.dir.join("bin/honk-core").to_string_lossy()
+    );
+
+    // honk-box present -> preferred over the legacy name.
+    std::fs::write(env.dir.join("bin/honk-box"), b"").unwrap();
+    let sup = Supervisor::new(&cfg).expect("honk-box supervisor");
+    assert_eq!(sup.bin_path, env.dir.join("bin/honk-box").to_string_lossy());
 }
 
 #[test]
 fn test_honk_service_args() {
+    // honk-box shares the sing-box CLI shape: run -D <work> -c <conf>.
     let args = process::build_service_args_for_core(
         ResolvedCore::Honk,
-        "/bin/honk-core",
+        "/bin/honk-box",
         "/work",
-        "/work/config.dae",
+        "/work/config.json",
         "",
     )
     .expect("honk default args");
-    assert_eq!(args, vec!["/bin/honk-core", "-c", "/work/config.dae"]);
-
-    let args_custom = process::build_service_args_for_core(
-        ResolvedCore::Honk,
-        "/bin/honk-core",
-        "/work",
-        "/work/config.dae",
-        "--disable-timestamp --config /alt.dae",
-    )
-    .expect("honk --config space");
     assert_eq!(
-        args_custom,
+        args,
         vec![
-            "/bin/honk-core",
-            "--disable-timestamp",
-            "--config",
-            "/alt.dae"
+            "/bin/honk-box",
+            "run",
+            "-D",
+            "/work",
+            "-c",
+            "/work/config.json"
         ]
     );
 
-    let args_eq = process::build_service_args_for_core(
+    let args_custom = process::build_service_args_for_core(
         ResolvedCore::Honk,
-        "/bin/honk-core",
+        "/bin/honk-box",
         "/work",
-        "/work/config.dae",
-        "--config=/alt.dae",
+        "/work/config.json",
+        "-c config.json -c honk-fragment.json",
     )
-    .expect("honk --config=");
-    assert_eq!(args_eq, vec!["/bin/honk-core", "--config=/alt.dae"]);
+    .expect("honk fragment args");
+    assert_eq!(
+        args_custom,
+        vec![
+            "/bin/honk-box",
+            "run",
+            "-D",
+            "/work",
+            "-c",
+            "config.json",
+            "-c",
+            "honk-fragment.json"
+        ]
+    );
 }
 
 #[test]
 fn test_honk_validate_config_preflight() {
     use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new("");
-    let bin = env.dir.join("bin/honk-core");
-    let dae = env.dir.join("config.dae");
-
-    // Non-executable binary rejected
-    std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+    let bin = env.dir.join("bin/honk-box");
+    let conf = env.dir.join("config.json");
+    // Mock honk-box: `check -D <work> -c <conf>` fails on a BAD marker in the
+    // config, proving preflight really runs `check` (not file-exists).
+    let script = "#!/bin/sh\nif [ \"$1\" = \"check\" ]; then grep -q BAD \"$5\" && exit 1; exit 0; fi\nexit 1\n";
+    std::fs::write(&bin, script).unwrap();
     let mut perms = std::fs::metadata(&bin).unwrap().permissions();
     perms.set_mode(0o644);
     std::fs::set_permissions(&bin, perms.clone()).unwrap();
-    std::fs::write(&dae, "global {}\n").unwrap();
+    std::fs::write(&conf, "{}\n").unwrap();
+
+    // Non-executable binary rejected.
     assert!(process::service_validate_config_for_core(
         ResolvedCore::Honk,
         bin.to_str().unwrap(),
         env.dir.to_str().unwrap(),
-        dae.to_str().unwrap(),
+        conf.to_str().unwrap(),
         "",
     )
     .is_err());
 
-    // Executable binary + valid config.dae passes
+    // Executable binary + config the mock check accepts passes.
     perms.set_mode(0o755);
     std::fs::set_permissions(&bin, perms).unwrap();
     assert!(process::service_validate_config_for_core(
         ResolvedCore::Honk,
         bin.to_str().unwrap(),
         env.dir.to_str().unwrap(),
-        dae.to_str().unwrap(),
+        conf.to_str().unwrap(),
         "",
     )
     .is_ok());
 
-    // Empty or invalid UTF-8 config.dae rejected
-    std::fs::write(&dae, "").unwrap();
-    assert!(process::service_validate_config_for_core(
+    // Config rejected by `check` fails preflight.
+    std::fs::write(&conf, "BAD\n").unwrap();
+    let err = process::service_validate_config_for_core(
         ResolvedCore::Honk,
         bin.to_str().unwrap(),
         env.dir.to_str().unwrap(),
-        dae.to_str().unwrap(),
+        conf.to_str().unwrap(),
         "",
     )
-    .is_err());
+    .expect_err("check must reject BAD config");
+    assert!(err.to_string().contains("honk-box check"), "{}", err);
 
-    std::fs::write(&dae, [0xff, 0xfe]).unwrap();
-    assert!(process::service_validate_config_for_core(
+    // Legacy config.dae only: migration error, old file untouched.
+    std::fs::remove_file(&conf).unwrap();
+    std::fs::write(env.dir.join("config.dae"), "global {}\n").unwrap();
+    let err = process::service_validate_config_for_core(
         ResolvedCore::Honk,
         bin.to_str().unwrap(),
         env.dir.to_str().unwrap(),
-        dae.to_str().unwrap(),
+        conf.to_str().unwrap(),
         "",
     )
-    .is_err());
-
-    // Custom --config=/alt.dae validates alt.dae even when default config.dae is missing
-    let _ = std::fs::remove_file(&dae);
-    let alt = env.dir.join("alt.dae");
-    std::fs::write(&alt, "global { log_level: info }\n").unwrap();
-    assert!(process::service_validate_config_for_core(
-        ResolvedCore::Honk,
-        bin.to_str().unwrap(),
-        env.dir.to_str().unwrap(),
-        dae.to_str().unwrap(),
-        &format!("--config={}", alt.display()),
-    )
-    .is_ok());
+    .expect_err("legacy dae must fail preflight");
+    assert!(err.to_string().contains("migrate"), "{}", err);
+    assert!(env.dir.join("config.dae").exists());
 }
 
 #[test]
 fn test_honk_spawn_and_validate_process() {
     use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new("");
-    let bin = env.dir.join("bin/honk-core");
+    let bin = env.dir.join("bin/honk-box");
     std::fs::write(&bin, "#!/bin/sh\nwhile true; do sleep 1; done\n").unwrap();
     let mut perms = std::fs::metadata(&bin).unwrap().permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&bin, perms).unwrap();
-    std::fs::write(env.dir.join("config.dae"), "global {}\n").unwrap();
+    std::fs::write(env.dir.join("config.json"), "{}\n").unwrap();
 
     let mut cfg = env.config.clone();
     cfg.core.core_type = CoreType::Honk;
@@ -1007,12 +1028,26 @@ fn test_honk_spawn_and_validate_process() {
     let mut sup = Supervisor::new(&cfg).expect("create honk supervisor");
     sup.start(&mut reactor).expect("start honk");
     let pid = sup.child_pid.expect("child pid");
-    assert!(process::validate_process(
+    assert!(process::validate_process_for_core(
+        ResolvedCore::Honk,
         pid,
         sup.child_starttime_ticks,
         &sup.bin_path
     ));
+    // comm fallback is core-scoped: sing-box must not accept a honk-box pid
+    // via comm alone (exe path here is the script, so this exercises comm).
+    assert!(!process::validate_process_for_core(
+        ResolvedCore::SingBox,
+        pid,
+        sup.child_starttime_ticks,
+        &sup.bin_path
+    ));
+    // Legacy comm name is dual-recognized for honk-box.
+    assert!(ResolvedCore::Honk.accepts_comm("honk-box"));
+    assert!(ResolvedCore::Honk.accepts_comm("honk-core"));
+    assert!(!ResolvedCore::SingBox.accepts_comm("honk-core"));
     assert!(std::path::Path::new(&sup.pid_path).exists());
+    assert!(sup.pid_path.ends_with("run/honk-box.pid"));
 
     sup.stop(&mut reactor).expect("stop honk");
     assert!(!std::path::Path::new(&sup.pid_path).exists());
