@@ -90,7 +90,7 @@
   <div class="card">
     <div class="section-title">Controls</div>
     <div class="actions">
-      <button id="btnSwitch" class="primary" onclick="runAction('switch')">Switch Core (honk ↔ sing-box)</button>
+      <button id="btnSwitch" class="primary" onclick="runAction('switch')">Switch Core (honk-box ↔ sing-box)</button>
       <button id="btnRefresh" onclick="refresh()">Refresh</button>
       <button id="btnReload" onclick="runAction('reload')">Reload</button>
       <button id="btnRestart" onclick="runAction('restart')">Restart</button>
@@ -176,8 +176,12 @@ function renderStatus(raw, configuredCore) {
   const vpnState = parseField(vpnSec, "State");
   const vpnIface = parseField(vpnSec, "Interface");
 
-  let core = configuredCore || "unknown";
-  if (apiEngine.includes("Honk Native API") || apiEngine.includes("Clash API")) core = "honk";
+  // CORE_TYPE canonical value is "honk-box"; "honk" is a legacy alias.
+  // Status tokens: honk-box = "Honk-Box Native API" (new) / "Honk Native
+  // API" (old) / "Clash API"; sing-box = plain "Native API" (dual-recognize).
+  let core = (configuredCore || "unknown").toLowerCase();
+  if (core === "honk") core = "honk-box";
+  if (apiEngine.includes("Honk-Box Native API") || apiEngine.includes("Honk Native API") || apiEngine.includes("Clash API")) core = "honk-box";
   else if (apiEngine.includes("Native API")) core = "sing-box";
 
   const healthy = proxyState.includes("RUNNING / healthy");
@@ -204,7 +208,7 @@ function renderStatus(raw, configuredCore) {
   document.getElementById("vpnState").textContent = vpnState ? (vpnIface ? `${vpnState} (${vpnIface})` : vpnState) : "--";
   document.getElementById("atpdInfo").textContent = atpdPid ? `PID ${atpdPid} (${atpdRss || "--"})` : (atpdState || "STOPPED");
 
-  const nextCore = core === "honk" ? "sing-box" : "honk";
+  const nextCore = core === "honk-box" ? "sing-box" : "honk-box";
   document.getElementById("btnSwitch").textContent = `Switch to ${nextCore}`;
   document.getElementById("btnToggle").textContent = lastRunning ? "Stop" : "Start";
 }

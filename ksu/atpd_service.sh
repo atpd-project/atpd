@@ -1,17 +1,43 @@
 #!/system/bin/sh
-# ATPd dual-core (sing-box + honk) boot/control entry for KernelSU, Magisk, and APatch.
+# ATPd dual-core (sing-box + honk-box) boot/control entry for KernelSU, Magisk, and APatch.
+#
+# Core layout (shared-config contract):
+#   bin/honk-box   honk-box binary (legacy name bin/honk-core still recognized,
+#                  with a warning; honk-box wins when both exist)
+#   bin/sing-box   sing-box binary
+#   config.json    ONE sing-box-style config shared by both cores
+#   config.dae     legacy honk config: no longer read, migration hint only;
+#                  never deleted by these scripts (rollback/backup)
+#   run/honk-box.pid / run/honk.pid   honk-box pid file (new / legacy name,
+#                  both recognized; comm honk-box and honk-core both accepted)
+#
+# CORE_TYPE values: "honk-box" (canonical), "honk" (legacy alias), "sing-box",
+# "auto".
+#
+# Auto rule (must match Rust compute_auto_core; detection is by binary only,
+# because both cores share config.json):
+#   honk present  = bin/honk-box or bin/honk-core exists
+#                   (CORE_BIN override, when set, replaces the bin/ probe and
+#                   is judged by basename: *honk* counts as honk-box)
+#   auto          = honk-box if honk present, else sing-box
+# i.e. with both binaries installed auto picks honk-box (the Rust priority;
+# the old shell rule picked sing-box in that case and waited on the wrong
+# PID). Pin CORE_TYPE="sing-box" to force sing-box. Falling back to sing-box
+# under auto is always logged (boot.log + stderr), never silent.
 
 ATP_ROOT="${ATP_ROOT:-/data/adb/atp}"
 ATPD="${ATP_ROOT}/atpd"
 SING_BOX="${ATP_ROOT}/bin/sing-box"
-HONK_CORE="${ATP_ROOT}/bin/honk-core"
+HONK_BOX="${ATP_ROOT}/bin/honk-box"
+HONK_CORE_LEGACY="${ATP_ROOT}/bin/honk-core"
 ATP_CONF="${ATP_ROOT}/atp.conf"
-SING_BOX_CONF="${ATP_ROOT}/config.json"
-HONK_CONF="${ATP_ROOT}/config.dae"
+SHARED_CONF="${ATP_ROOT}/config.json"
+LEGACY_DAE_CONF="${ATP_ROOT}/config.dae"
 RUN_DIR="${ATP_ROOT}/run"
 ATPD_PID_FILE="${RUN_DIR}/atpd.pid"
 SING_BOX_PID_FILE="${RUN_DIR}/sing-box.pid"
-HONK_PID_FILE="${RUN_DIR}/honk.pid"
+HONK_BOX_PID_FILE="${RUN_DIR}/honk-box.pid"
+HONK_PID_FILE_LEGACY="${RUN_DIR}/honk.pid"
 BOOT_LOG="${RUN_DIR}/boot.log"
 BOOT_WAIT="${BOOT_WAIT:-180}"
 START_WAIT="${START_WAIT:-45}"
@@ -32,45 +58,105 @@ fail() {
     return 1
 }
 
+warn() {
+    write_log "WARNING: $*"
+    printf 'ATPD: WARNING: %s\n' "$*" >&2
+}
+
 load_conf() {
+    CORE_TYPE=""
+    CORE_BIN=""
+    CORE_CONFIG=""
+    VPN_AUTO_MODE=""
     if [ -r "${ATP_CONF}" ]; then
         . "${ATP_CONF}"
     fi
+    CORE_BIN_OVERRIDE="${CORE_BIN:-}"
+    CORE_CONFIG_OVERRIDE="${CORE_CONFIG:-}"
+}
+
+resolve_path() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "${ATP_ROOT}" "$1" ;;
+    esac
+}
+
+# comm name for a binary path: basename truncated to the kernel's 15 chars.
+comm_name_of() {
+    printf '%.15s\n' "${1##*/}"
 }
 
 resolve_core() {
     load_conf
     case "${CORE_TYPE:-auto}" in
-        honk|HONK)
-            ACTIVE_CORE="honk"
+        honk-box|HONK-BOX|honk|HONK)
+            ACTIVE_CORE="honk-box"
             ;;
         sing-box|SING-BOX)
             ACTIVE_CORE="sing-box"
             ;;
         auto|AUTO|'')
-            if [ -x "${HONK_CORE}" ] && [ -r "${HONK_CONF}" ] && { [ ! -x "${SING_BOX}" ] || [ ! -r "${SING_BOX_CONF}" ]; }; then
-                ACTIVE_CORE="honk"
+            honk_present=0
+            if [ -n "${CORE_BIN_OVERRIDE}" ]; then
+                case "${CORE_BIN_OVERRIDE##*/}" in
+                    *honk*|*HONK*) honk_present=1 ;;
+                esac
+            elif [ -e "${HONK_BOX}" ] || [ -e "${HONK_CORE_LEGACY}" ]; then
+                honk_present=1
+            fi
+            if [ "${honk_present}" = "1" ]; then
+                ACTIVE_CORE="honk-box"
+                write_log "CORE_TYPE=auto resolved to honk-box (honk binary present)"
             else
                 ACTIVE_CORE="sing-box"
+                if [ -n "${CORE_BIN_OVERRIDE}" ]; then
+                    warn "CORE_TYPE=auto: CORE_BIN override (${CORE_BIN_OVERRIDE}) does not name a honk binary; falling back to sing-box."
+                elif [ -e "${LEGACY_DAE_CONF}" ]; then
+                    warn "CORE_TYPE=auto: legacy config.dae found but no honk-box/honk-core binary; falling back to sing-box. Migrate config.dae to the shared config.json and place the core at bin/honk-box (config.dae is left untouched)."
+                else
+                    warn "CORE_TYPE=auto: no honk-box/honk-core binary found; falling back to sing-box."
+                fi
             fi
             ;;
         *)
-            fail "invalid CORE_TYPE: ${CORE_TYPE}"
+            fail "invalid CORE_TYPE: ${CORE_TYPE} (expected auto, sing-box, honk-box, or legacy alias honk)"
             return 1
             ;;
     esac
 
-    if [ "${ACTIVE_CORE}" = "honk" ]; then
-        CORE_BIN="${HONK_CORE}"
-        CORE_CONF="${HONK_CONF}"
-        CORE_PID_FILE="${HONK_PID_FILE}"
-        CORE_PROC="honk-core"
+    # Effective binary: CORE_BIN override wins as-is (mirrors atpd); else the
+    # per-core default, honk-box preferred over legacy honk-core.
+    HONK_BIN_LEGACY=0
+    if [ -n "${CORE_BIN_OVERRIDE}" ]; then
+        EFF_CORE_BIN="$(resolve_path "${CORE_BIN_OVERRIDE}")"
+    elif [ "${ACTIVE_CORE}" = "honk-box" ]; then
+        if [ -e "${HONK_BOX}" ]; then
+            EFF_CORE_BIN="${HONK_BOX}"
+        elif [ -e "${HONK_CORE_LEGACY}" ]; then
+            EFF_CORE_BIN="${HONK_CORE_LEGACY}"
+        else
+            EFF_CORE_BIN="${HONK_BOX}"
+        fi
     else
-        CORE_BIN="${SING_BOX}"
-        CORE_CONF="${SING_BOX_CONF}"
-        CORE_PID_FILE="${SING_BOX_PID_FILE}"
-        CORE_PROC="sing-box"
+        EFF_CORE_BIN="${SING_BOX}"
     fi
+    case "${EFF_CORE_BIN##*/}" in
+        honk-core|*honk-core*) HONK_BIN_LEGACY=1 ;;
+    esac
+    if [ -n "${CORE_BIN_OVERRIDE}" ]; then
+        case "${ACTIVE_CORE}:${EFF_CORE_BIN##*/}" in
+            honk-box:*sing-box*|sing-box:*honk*)
+                warn "CORE_BIN override (${EFF_CORE_BIN}) names the other core's binary but CORE_TYPE resolves to ${ACTIVE_CORE}; atpd will run the override binary as-is."
+                ;;
+        esac
+    fi
+    if [ "${ACTIVE_CORE}" = "honk-box" ] && [ "${HONK_BIN_LEGACY}" = "1" ]; then
+        warn "using legacy binary name ${EFF_CORE_BIN}; rename/replace it with bin/honk-box (old file is left untouched)."
+    fi
+
+    EFF_CORE_CONF="$(resolve_path "${CORE_CONFIG_OVERRIDE:-config.json}")"
+    CORE_PROC="${ACTIVE_CORE}"
 }
 
 pid_alive() {
@@ -83,14 +169,32 @@ pid_alive() {
     kill -0 "${pid}" 2>/dev/null
 }
 
+# pid_matches <pid-file> <comm-name>...
 pid_matches() {
     pid_file="$1"
-    expected_name="$2"
+    shift
     pid_alive "${pid_file}" || return 1
     IFS= read -r pid < "${pid_file}"
     [ -r "/proc/${pid}/comm" ] || return 1
     IFS= read -r process_name < "/proc/${pid}/comm"
-    [ "${process_name}" = "${expected_name}" ]
+    for expected_name in "$@"; do
+        [ "${process_name}" = "${expected_name}" ] && return 0
+    done
+    return 1
+}
+
+# Is the resolved core running? Dual-recognizes pid-file names
+# (honk-box.pid / honk.pid) and comm names (honk-box / honk-core), plus a
+# CORE_BIN override's basename.
+core_pid_matches() {
+    override_comm=""
+    [ -n "${CORE_BIN_OVERRIDE:-}" ] && override_comm="$(comm_name_of "${EFF_CORE_BIN}")"
+    if [ "${ACTIVE_CORE}" = "honk-box" ]; then
+        pid_matches "${HONK_BOX_PID_FILE}" honk-box honk-core ${override_comm} ||
+        pid_matches "${HONK_PID_FILE_LEGACY}" honk-box honk-core ${override_comm}
+    else
+        pid_matches "${SING_BOX_PID_FILE}" sing-box ${override_comm}
+    fi
 }
 
 check_atpd_layout() {
@@ -102,8 +206,28 @@ check_atpd_layout() {
 check_layout() {
     check_atpd_layout || return 1
     resolve_core || return 1
-    [ -x "${CORE_BIN}" ] || { fail "missing executable: ${CORE_BIN}"; return 1; }
-    [ -r "${CORE_CONF}" ] || { fail "missing configuration: ${CORE_CONF}"; return 1; }
+    if [ ! -x "${EFF_CORE_BIN}" ]; then
+        if [ "${ACTIVE_CORE}" = "honk-box" ] && [ -z "${CORE_BIN_OVERRIDE}" ]; then
+            fail "missing executable: ${HONK_BOX} (legacy name bin/honk-core also recognized)"
+        else
+            fail "missing executable: ${EFF_CORE_BIN}"
+        fi
+        return 1
+    fi
+    case "${EFF_CORE_CONF}" in
+        *.dae|*.DAE)
+            fail "CORE_CONFIG points at legacy ${EFF_CORE_CONF}: config.dae is no longer read. Migrate it to the shared sing-box-style config.json (both cores read it), update CORE_CONFIG, and keep the .dae file as backup."
+            return 1
+            ;;
+    esac
+    if [ ! -r "${EFF_CORE_CONF}" ]; then
+        if [ -e "${LEGACY_DAE_CONF}" ]; then
+            fail "missing shared config: ${EFF_CORE_CONF}. Legacy config.dae is no longer read: migrate it to sing-box-style config.json (shared by honk-box and sing-box); config.dae is left untouched as backup."
+        else
+            fail "missing configuration: ${EFF_CORE_CONF}"
+        fi
+        return 1
+    fi
 }
 
 wait_for_boot() {
@@ -123,13 +247,24 @@ check_config() {
     check_layout || return 1
     "${ATPD}" -c "${ATP_CONF}" check || return 1
     if [ "${ACTIVE_CORE}" = "sing-box" ]; then
-        "${SING_BOX}" check -c "${SING_BOX_CONF}" -D "${ATP_ROOT}" || return 1
+        "${EFF_CORE_BIN}" check -c "${EFF_CORE_CONF}" -D "${ATP_ROOT}" || return 1
+    elif [ "${HONK_BIN_LEGACY}" = "1" ]; then
+        warn "skipping 'check' for legacy honk-core CLI; running --version only. Rename/replace the binary with bin/honk-box for full config validation."
+    else
+        "${EFF_CORE_BIN}" check -c "${EFF_CORE_CONF}" -D "${ATP_ROOT}" || return 1
     fi
     "${ATPD}" version
-    if [ "${ACTIVE_CORE}" = "sing-box" ]; then
-        "${SING_BOX}" version
+    if [ -n "${CORE_BIN_OVERRIDE}" ]; then
+        case "${ACTIVE_CORE}:${EFF_CORE_BIN##*/}" in
+            honk-box:*sing-box*|sing-box:*honk*)
+                warn "CORE_BIN override (${EFF_CORE_BIN}) names the other core's binary but CORE_TYPE resolves to ${ACTIVE_CORE}; atpd will run the override binary as-is."
+                ;;
+        esac
+    fi
+    if [ "${ACTIVE_CORE}" = "honk-box" ] && [ "${HONK_BIN_LEGACY}" = "1" ]; then
+        "${EFF_CORE_BIN}" --version
     else
-        "${HONK_CORE}" --version
+        "${EFF_CORE_BIN}" version
     fi
 }
 
@@ -152,7 +287,7 @@ start_daemon() {
     fi
 
     if pid_matches "${ATPD_PID_FILE}" atpd &&
-       pid_matches "${CORE_PID_FILE}" "${CORE_PROC}"; then
+       core_pid_matches; then
         write_log "already running (${ACTIVE_CORE})"
         return 0
     fi
@@ -162,9 +297,16 @@ start_daemon() {
         return 1
     fi
 
-    if command -v pidof >/dev/null 2>&1 && pidof "${CORE_PROC}" >/dev/null 2>&1; then
-        fail "another ${CORE_PROC} is running; stop it first"
-        return 1
+    if command -v pidof >/dev/null 2>&1; then
+        if [ "${ACTIVE_CORE}" = "honk-box" ]; then
+            if pidof honk-box >/dev/null 2>&1 || pidof honk-core >/dev/null 2>&1; then
+                fail "another honk-box/honk-core is running; stop it first"
+                return 1
+            fi
+        elif pidof sing-box >/dev/null 2>&1; then
+            fail "another sing-box is running; stop it first"
+            return 1
+        fi
     fi
 
     write_log "starting atpd (${ACTIVE_CORE})"
@@ -173,7 +315,7 @@ start_daemon() {
     waited=0
     while [ "${waited}" -lt "${START_WAIT}" ]; do
         if pid_matches "${ATPD_PID_FILE}" atpd &&
-           pid_matches "${CORE_PID_FILE}" "${CORE_PROC}"; then
+           core_pid_matches; then
             "${ATPD}" -c "${ATP_CONF}" -n status > "${RUN_DIR}/startup-status.log" 2>&1
             if grep -q "API Engine" "${RUN_DIR}/startup-status.log" &&
                grep -q "RUNNING / healthy" "${RUN_DIR}/startup-status.log"; then
@@ -201,11 +343,11 @@ stop_daemon() {
 
     if pid_matches "${ATPD_PID_FILE}" atpd; then
         "${ATPD}" -c "${ATP_CONF}" stop
-    elif pid_matches "${CORE_PID_FILE}" "${CORE_PROC}"; then
+    elif core_pid_matches; then
         fail "orphaned ${CORE_PROC} is still running; inspect it before cleanup"
         return 1
     else
-        rm -f "${ATPD_PID_FILE}" "${SING_BOX_PID_FILE}" "${HONK_PID_FILE}"
+        rm -f "${ATPD_PID_FILE}" "${SING_BOX_PID_FILE}" "${HONK_BOX_PID_FILE}" "${HONK_PID_FILE_LEGACY}"
         write_log "already stopped"
     fi
 }
