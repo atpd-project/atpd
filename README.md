@@ -85,14 +85,17 @@ Ultra-lightweight, zero-firewall transparent proxy daemon for rooted Android dev
 ├── atpd                 ── ATP daemon
 ├── atp.conf             ── ATP settings (optional)
 ├── bin/
-│   └── sing-box         ── Proxy core binary
-├── config.json          ── sing-box configuration (Native API)
+│   ├── sing-box         ── Proxy core binary (sing-box)
+│   └── honk-box         ── Proxy core binary (honk-box, alternative core)
+├── config.json          ── Shared core configuration (sing-box and honk-box read the same file)
 ├── sing-box.log         ── sing-box log (rotated at 10 MB, 3 copies kept)
+├── honk-box.log         ── honk-box log (rotated at 10 MB, 3 copies kept)
 └── run/                 ── Runtime directory (auto-created)
     ├── atpd.pid         ── atpd PID
     ├── atpd.sock        ── UDS command socket (0600)
     ├── atp.log          ── atpd log
-    └── sing-box.pid     ── sing-box PID
+    ├── sing-box.pid     ── sing-box PID (when sing-box is the active core)
+    └── honk-box.pid     ── honk-box PID (when honk-box is the active core)
 ```
 
 ---
@@ -107,6 +110,7 @@ Download `atpd-<version>-android-arm64.tar.gz` from [Releases](https://github.co
 mkdir -p /data/adb/atp/bin /data/adb/atp/run
 tar -xzf atpd-*-android-arm64.tar.gz -C /data/adb/atp ./atpd
 cp /path/to/sing-box /data/adb/atp/bin/sing-box
+# Alternative core (same shared config.json): cp /path/to/honk-box /data/adb/atp/bin/honk-box
 cp /path/to/config.json /data/adb/atp/config.json
 chmod 755 /data/adb/atp/atpd /data/adb/atp/bin/sing-box
 ```
@@ -135,18 +139,20 @@ The boot script from the C version works unchanged with the Rust binary. Copy [`
 ### `atp.conf` (optional)
 
 ```ini
-# Proxy core: auto (default), sing-box, or honk (switchable via atpd reload or restart)
+# Proxy core: auto (default), sing-box, or honk-box (legacy value "honk" is still accepted;
+# switchable via atpd reload or restart). Both cores read the same config.json.
 # CORE_TYPE="auto"
-# Optional per-core overrides (paths can be relative to DATA_DIR; fall back to SERVICE_ARGS / SERVICE_ENV)
+# Optional per-core overrides (paths can be relative to DATA_DIR; fall back to SERVICE_ARGS / SERVICE_ENV;
+# legacy HONK_ARGS / HONK_ENV are still accepted as aliases of HONKBOX_ARGS / HONKBOX_ENV)
 # SINGBOX_ARGS="-c config.json -c ebpf-inbound.json"
-# HONK_ENV="HONK_RUNTIME_DIR=run/honk_rt"
+# HONKBOX_ARGS="-c config.json"
 
 # Core user and group
 CORE_USER_GROUP="root:net_admin"
 
 LOG_TIMESTAMP=1
 
-# API connection (auto-detected from config.json for sing-box, or config.dae clash_api for honk)
+# API connection (auto-detected from the shared config.json: services[type=api] and/or experimental.clash_api)
 # API_HOST="127.0.0.1"
 # API_PORT=9080
 # API_SECRET=""
@@ -174,7 +180,7 @@ TCP_CONGESTION="auto"
 
 Older key names (`WORK_DIR`, `CLASH_SECRET`, `VPN_AUTO_CLASH_MODE`, `VPN_CLASH_MODE`, `VPN_DEFAULT_MODE`) are still accepted.
 
-### `config.json` (sing-box)
+### `config.json` (shared by sing-box and honk-box)
 
 ```json
 {
@@ -182,7 +188,9 @@ Older key names (`WORK_DIR`, `CLASH_SECRET`, `VPN_AUTO_CLASH_MODE`, `VPN_CLASH_M
   "services": [
     { "type": "api", "tag": "api-service", "listen": "127.0.0.1", "listen_port": 9080 }
   ],
-  "experimental": { "clash_api": {} },
+  "experimental": {
+    "clash_api": { "external_controller": "127.0.0.1:9090", "secret": "" }
+  },
   "inbounds": [
     {
       "type": "ebpf",
@@ -196,13 +204,24 @@ Older key names (`WORK_DIR`, `CLASH_SECRET`, `VPN_AUTO_CLASH_MODE`, `VPN_CLASH_M
 }
 ```
 
-`services[].type: "api"` exposes the Native API that `atpd` uses for health checks, status and Clash mode control. The empty `experimental.clash_api` object enables sing-box's mode engine. On Android, `include_package` / `exclude_package` can be added to the eBPF inbound.
+Both cores read this one file — there is no separate honk-box configuration. `atpd` launches the active core the same way for either binary (`<core> run -D <data_dir> -c <data_dir>/config.json`) and validates it with `<core> check -c <data_dir>/config.json` before starting or switching. Place the honk-box binary at `bin/honk-box` (from [atpd-project/honk-box](https://github.com/atpd-project/honk-box)) and/or sing-box at `bin/sing-box`; with `CORE_TYPE="auto"` the installed binary decides, or set `CORE_TYPE="honk-box"` / `CORE_TYPE="sing-box"` explicitly. Switching cores does not swap configuration files.
 
-When a supported VPN interface (`ipsecN`, `tunN`, `wgN`, `warpN`, `tailscaleN`) comes up, `atpd` checks that `VPN_TARGET_MODE` is one of sing-box's modes, saves the current mode and switches to the target. When the VPN goes down, it restores the saved mode (or `VPN_FALLBACK_MODE`).
+`services[].type: "api"` exposes the Native API that `atpd` uses for health checks, status and Clash mode control with sing-box. `experimental.clash_api` is the endpoint `atpd` uses with honk-box (default port `9090`) for health checks, status metrics, and Clash mode switching (`Rule` / `Global` / `Direct`), and enables sing-box's mode engine. Keep the shared file to fields both cores understand; core-specific extras (for example each core's own eBPF inbound options) belong in a per-core fragment appended via `SINGBOX_ARGS` / `HONKBOX_ARGS` with an extra `-c`. On Android, `include_package` / `exclude_package` can be added to the sing-box eBPF inbound. Verify a shared file against both cores before deploying it:
 
-### `config.dae` (honk)
+```bash
+sing-box check -c /data/adb/atp/config.json
+honk-box check -c /data/adb/atp/config.json
+```
 
-Place `honk-core` at `bin/honk-core` and its dae-syntax config at `config.dae` (or set `CORE_TYPE="honk"`). `atpd` launches `honk-core -c <data_dir>/config.dae` and connects to `experimental.clash_api` (default port `9090`) for health checks, status metrics, and Clash mode switching (`Rule` / `Global` / `Direct`).
+When a supported VPN interface (`ipsecN`, `tunN`, `wgN`, `warpN`, `tailscaleN`) comes up, `atpd` checks that `VPN_TARGET_MODE` is one of the active core's modes, saves the current mode and switches to the target. When the VPN goes down, it restores the saved mode (or `VPN_FALLBACK_MODE`).
+
+### Migrating from honk-core + `config.dae`
+
+honk was renamed to [honk-box](https://github.com/atpd-project/honk-box) and aligned with sing-box: the binary is now `honk-box`, the configuration is sing-box-style JSON, and the CLI is `run` / `check` / `version`. To migrate an existing honk deployment:
+
+1. Wait for a honk-box release that ships the JSON configuration and `run`/`check` CLI, and install it as `bin/honk-box`. Note that `v0.1.0-beta.19` still ships the old form (asset `honk-android-arm64.tar.gz` containing `honk-core`, dae-syntax config) — renaming that binary alone is not a migration.
+2. Convert `config.dae` to JSON and merge it into the shared `config.json` (nodes/groups/routing become `outbounds`/`route`; `experimental.clash_api` keeps its name). There is no automatic converter; keep `config.dae` and `bin/honk-core` in place until the new core is verified, so rollback stays possible.
+3. Update `atp.conf` if needed: `CORE_TYPE="honk-box"` (the legacy `CORE_TYPE="honk"` and `HONK_ARGS` / `HONK_ENV` keys are still accepted), then `atpd check` and `atpd reload` (or restart) to switch.
 
 ---
 
@@ -232,5 +251,6 @@ GPL-3.0 License.
 ## 🙏 Acknowledgments
 
 - **[sing-box]** by [SagerNet](https://github.com/SagerNet) — The universal proxy core providing native eBPF inbound and Native API capabilities.
+- **[honk-box](https://github.com/atpd-project/honk-box)** — The alternative eBPF proxy core, sharing the same `config.json`.
 - **[AndroidTProxyShell]** by [CHIZI-0618](https://github.com/CHIZI-0618) — Transparent proxying patterns on Android.
 - **[atp4pixel]** by [yapixel](https://github.com/yapixel/atp4pixel) — Pure eBPF architecture reference for Android GKI kernels.
