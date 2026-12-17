@@ -39,11 +39,24 @@ pub enum ResolvedCore {
     Honk,
 }
 
-/// Both cores read the same sing-box-style `config.json` maintained in the
-/// data dir; there is no per-core config file anymore. The legacy honk
-/// `config.dae` is only probed to print a migration hint (never parsed,
-/// never deleted by atpd).
-pub const SHARED_CORE_CONFIG_NAME: &str = "config.json";
+/// Per-core config files in the data dir: `honk.json` for honk-box and
+/// `sing-box.json` for sing-box (not `honk-box.json`, and no longer one
+/// shared `config.json`). Logically the two files share one body
+/// (nodes/groups/rules/DNS) kept identical in both; physically each file
+/// also carries its own core's fragment (API endpoint form, eBPF inbound
+/// dialect, core-only fields), so switching cores swaps the config file
+/// along with the binary.
+///
+/// Migration compat (chosen policy, mirrored by the KSU scripts):
+/// - Legacy shared `config.json` is still read as a fallback when the
+///   active core's own file is absent, always with a visible migration
+///   warning. atpd never renames, rewrites, or deletes it.
+/// - Legacy honk `config.dae` cannot be compat-read (honk-box only reads
+///   JSON and atpd no longer parses dae syntax), so it fails preflight
+///   with explicit migration steps instead. It is likewise never deleted.
+pub const HONK_CONFIG_NAME: &str = "honk.json";
+pub const SINGBOX_CONFIG_NAME: &str = "sing-box.json";
+pub const LEGACY_SHARED_CONFIG_NAME: &str = "config.json";
 pub const LEGACY_HONK_CONFIG_NAME: &str = "config.dae";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +81,7 @@ const SINGBOX_SPEC: CoreSpec = CoreSpec {
     display_name: "sing-box",
     bin_name: "sing-box",
     legacy_bin_name: None,
-    conf_name: SHARED_CORE_CONFIG_NAME,
+    conf_name: SINGBOX_CONFIG_NAME,
     log_name: "sing-box.log",
     pid_name: "sing-box.pid",
     api_label: "Native API",
@@ -82,7 +95,7 @@ const HONK_SPEC: CoreSpec = CoreSpec {
     display_name: "honk-box",
     bin_name: "honk-box",
     legacy_bin_name: Some("honk-core"),
-    conf_name: SHARED_CORE_CONFIG_NAME,
+    conf_name: HONK_CONFIG_NAME,
     log_name: "honk-box.log",
     pid_name: "honk-box.pid",
     api_label: "Clash API",
@@ -110,6 +123,12 @@ impl ResolvedCore {
 
     pub fn legacy_bin_name(self) -> Option<&'static str> {
         self.spec().legacy_bin_name
+    }
+
+    /// Per-core config file name in the data dir (`honk.json` /
+    /// `sing-box.json`).
+    pub fn conf_name(self) -> &'static str {
+        self.spec().conf_name
     }
 
     /// `/proc/<pid>/comm` names accepted for this core. honk-box dual-recognizes
@@ -575,17 +594,49 @@ fn apply_core_api_endpoint(
     Ok(())
 }
 
-fn shared_config_path(cfg: &Config) -> std::path::PathBuf {
-    if !cfg.core.core_config.is_empty() {
-        std::path::PathBuf::from(&cfg.core.core_config)
-    } else {
-        let base_dir = if cfg.core.data_dir.is_empty() {
-            "."
-        } else {
-            &cfg.core.data_dir
-        };
-        Path::new(base_dir).join(SHARED_CORE_CONFIG_NAME)
+/// Where the effective core config path came from. `LegacyShared` is the
+/// migration-compat fallback and must always be announced, never silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreConfigSource {
+    /// Explicit `CORE_CONFIG` override, used as-is for the active core.
+    Override,
+    /// The active core's own file (`honk.json` / `sing-box.json`).
+    PerCore,
+    /// Legacy shared `config.json`, read only because the per-core file
+    /// is absent.
+    LegacyShared,
+}
+
+/// Resolve the config file for `core`: `CORE_CONFIG` override first, then
+/// the per-core file in the data dir, then legacy shared `config.json`
+/// when the per-core file is absent (compat read; the caller warns).
+/// When nothing exists the per-core path is returned so errors name the
+/// file the user should create.
+pub fn resolve_core_config_path(
+    base_dir: &str,
+    core_config_override: &str,
+    core: ResolvedCore,
+) -> (std::path::PathBuf, CoreConfigSource) {
+    if !core_config_override.is_empty() {
+        return (
+            std::path::PathBuf::from(core_config_override),
+            CoreConfigSource::Override,
+        );
     }
+    let base = Path::new(if base_dir.is_empty() { "." } else { base_dir });
+    let per_core = base.join(core.conf_name());
+    if per_core.exists() {
+        return (per_core, CoreConfigSource::PerCore);
+    }
+    let legacy = base.join(LEGACY_SHARED_CONFIG_NAME);
+    if legacy.exists() {
+        return (legacy, CoreConfigSource::LegacyShared);
+    }
+    (per_core, CoreConfigSource::PerCore)
+}
+
+fn core_config_path(cfg: &Config, core: ResolvedCore) -> (std::path::PathBuf, CoreConfigSource) {
+    resolve_core_config_path(&cfg.core.data_dir, &cfg.core.core_config, core)
 }
 
 fn is_legacy_dae_path(path: &Path) -> bool {
@@ -593,13 +644,22 @@ fn is_legacy_dae_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("dae"))
 }
 
-/// Read and parse the shared `config.json`. Returns `None` when the file is
-/// absent or when `CORE_CONFIG` still points at a legacy `.dae` file (the
-/// caller then applies defaults; preflight reports the migration error).
-fn read_shared_config_json(
+fn is_legacy_shared_config_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n == LEGACY_SHARED_CONFIG_NAME)
+}
+
+/// Read and parse the active core's config JSON (`honk.json` /
+/// `sing-box.json`, a `CORE_CONFIG` override, or the legacy shared
+/// `config.json` fallback). Returns `None` when the file is absent or
+/// when `CORE_CONFIG` still points at a legacy `.dae` file (the caller
+/// then applies defaults; preflight reports the migration error). The
+/// returned label names the file actually read, for error messages.
+fn read_core_config_json(
     cfg: &Config,
-) -> Result<Option<crate::utils::json::JsonValue>, ConfigError> {
-    let conf_path = shared_config_path(cfg);
+    core: ResolvedCore,
+) -> Result<Option<(crate::utils::json::JsonValue, String)>, ConfigError> {
+    let (conf_path, _source) = core_config_path(cfg, core);
     if is_legacy_dae_path(&conf_path) || !conf_path.exists() {
         return Ok(None);
     }
@@ -607,7 +667,11 @@ fn read_shared_config_json(
         .map_err(|e| ConfigError::Json(format!("{}: {}", conf_path.display(), e)))?;
     let doc = crate::utils::json::parse_str(&content)
         .map_err(|e| ConfigError::Json(format!("{}: {}", conf_path.display(), e)))?;
-    Ok(Some(doc))
+    let label = conf_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| conf_path.to_string_lossy().into_owned());
+    Ok(Some((doc, label)))
 }
 
 fn json_opt_str<'a>(
@@ -638,13 +702,13 @@ fn json_opt_bool(
     }
 }
 
-/// sing-box-only fields in the shared config that honk-box silently ignores
-/// (or, for `services[].listen_port`, rejects) instead of erroring, per the
-/// sing-box-alignment review. Returned as dotted paths for a visible warning
-/// when honk-box is the active core; the shared-config whitelist is the
-/// intersection both cores honor, everything listed here must move to a
-/// per-core fragment or be dropped before switching cores.
-pub fn honk_ignored_shared_fields(root: &crate::utils::json::JsonValue) -> Vec<&'static str> {
+/// sing-box-only fields that honk-box silently ignores (or, for
+/// `services[].listen_port`, rejects) instead of erroring, per the
+/// sing-box-alignment review. Returned as dotted paths for a visible
+/// warning when they appear in the file honk-box is about to read
+/// (`honk.json`, or a legacy shared `config.json` under compat read):
+/// they belong in the `sing-box.json` fragment, not in honk-box's file.
+pub fn honk_ignored_config_fields(root: &crate::utils::json::JsonValue) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     let mut push = |name: &'static str| {
         if !out.contains(&name) {
@@ -723,7 +787,7 @@ pub fn honk_ignored_shared_fields(root: &crate::utils::json::JsonValue) -> Vec<&
 }
 
 fn sync_from_singbox_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
-    let Some(doc) = read_shared_config_json(cfg)? else {
+    let Some((doc, label)) = read_core_config_json(cfg, ResolvedCore::SingBox)? else {
         return Ok(());
     };
     let Some(root) = doc.as_object() else {
@@ -755,24 +819,17 @@ fn sync_from_singbox_json(cfg: &mut Config, presence: &ConfigPresence) -> Result
         // sing-box form: listen is a bare IP, the port is listen_port.
         // TEMPORARY FALLBACK: a merged listen="ip:port" (honk-box form) is
         // also accepted here via apply_core_api_endpoint; sing-box itself
-        // would not accept that entry, so do not rely on it in shared config.
-        let listen = json_opt_str(svc, "listen", SHARED_CORE_CONFIG_NAME)?;
+        // would not accept that entry, so do not rely on it in sing-box.json.
+        let listen = json_opt_str(svc, "listen", &label)?;
         let explicit_port =
             match svc.get("listen_port").or_else(|| svc.get("port")) {
                 Some(pv) => Some(pv.as_i64().and_then(|v| i32::try_from(v).ok()).ok_or_else(
-                    || ConfigError::Validation("invalid port type in config.json".to_string()),
+                    || ConfigError::Validation(format!("invalid port type in {}", label)),
                 )?),
                 None => None,
             };
-        let secret = json_opt_str(svc, "secret", SHARED_CORE_CONFIG_NAME)?;
-        apply_core_api_endpoint(
-            cfg,
-            presence,
-            listen,
-            explicit_port,
-            secret,
-            SHARED_CORE_CONFIG_NAME,
-        )?;
+        let secret = json_opt_str(svc, "secret", &label)?;
+        apply_core_api_endpoint(cfg, presence, listen, explicit_port, secret, &label)?;
     }
     Ok(())
 }
@@ -793,14 +850,16 @@ fn honk_endpoint_from(
     })
 }
 
-/// Extract the honk-box control API endpoint from the shared `config.json`.
+/// Extract the honk-box control API endpoint from `honk.json` (or the
+/// legacy shared `config.json` under compat read).
 ///
 /// Semantic differences vs sing-box (alignment review §2.6): honk-box
 /// `experimental.native_api.listen` and `services[api].listen` are merged
 /// `"ip:port"` strings, while sing-box `services[api]` splits
 /// `listen`/`listen_port`. A services entry carrying `listen_port` is
-/// therefore the sing-box entry in the shared file and is NOT a honk-box
-/// endpoint (honk-box would reject it); only merged-listen entries count.
+/// the sing-box form (it belongs in `sing-box.json`) and is NOT a
+/// honk-box endpoint (honk-box would reject it); only merged-listen
+/// entries count.
 ///
 /// Precedence, highest first: native_api `enabled:true`, honk-form
 /// services[api|native_api], clash_api `external_controller`, native_api
@@ -808,7 +867,7 @@ fn honk_endpoint_from(
 /// old .dae rule that a clash-only config selects Clash while an explicit
 /// native_api selects Native.
 fn sync_from_honk_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<(), ConfigError> {
-    let Some(doc) = read_shared_config_json(cfg)? else {
+    let Some((doc, label)) = read_core_config_json(cfg, ResolvedCore::Honk)? else {
         cfg.core.honk_api_kind = HonkApiKind::Native;
         if !presence.api_port {
             cfg.api.port = HonkApiKind::Native.default_port();
@@ -823,13 +882,14 @@ fn sync_from_honk_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<()
         return Ok(());
     };
 
-    let ignored = honk_ignored_shared_fields(root);
+    let ignored = honk_ignored_config_fields(root);
     if !ignored.is_empty() {
         crate::log_warn!(
-            "honk-box: shared {} contains sing-box-only field(s) honk-box silently ignores/rejects: {}; \
-             they take effect only under sing-box (move them to a per-core fragment or drop them)",
-            SHARED_CORE_CONFIG_NAME,
-            ignored.join(", ")
+            "honk-box: {} contains sing-box-only field(s) honk-box silently ignores/rejects: {}; \
+             they belong in the {} fragment, not in honk-box's file",
+            label,
+            ignored.join(", "),
+            SINGBOX_CONFIG_NAME
         );
     }
 
@@ -838,7 +898,11 @@ fn sync_from_honk_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<()
     let clash_api = experimental.and_then(|e| e.get("clash_api"));
 
     let native_enabled = match native_api {
-        Some(obj) => json_opt_bool(obj, "enabled", "config.json experimental.native_api")?,
+        Some(obj) => json_opt_bool(
+            obj,
+            "enabled",
+            &format!("{} experimental.native_api", label),
+        )?,
         None => None,
     };
 
@@ -852,13 +916,13 @@ fn sync_from_honk_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<()
             if svc.get("listen_port").is_some() {
                 continue; // sing-box-form entry; see doc comment above.
             }
-            if json_opt_bool(svc, "enabled", "config.json services[api]")? == Some(false) {
+            if json_opt_bool(svc, "enabled", &format!("{} services[api]", label))? == Some(false) {
                 continue;
             }
             service_endpoint = Some(honk_endpoint_from(
                 svc,
                 "listen",
-                "config.json services[api]",
+                &format!("{} services[api]", label),
             )?);
             break;
         }
@@ -869,7 +933,7 @@ fn sync_from_honk_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<()
             let ep = honk_endpoint_from(
                 obj,
                 "external_controller",
-                "config.json experimental.clash_api",
+                &format!("{} experimental.clash_api", label),
             )?;
             ep.listen
                 .as_deref()
@@ -885,20 +949,24 @@ fn sync_from_honk_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<()
             Some(honk_endpoint_from(
                 native_api.expect("enabled checked"),
                 "listen",
-                "config.json experimental.native_api",
+                &format!("{} experimental.native_api", label),
             )?),
-            "config.json experimental.native_api",
+            format!("{} experimental.native_api", label),
         )
     } else if let Some(ep) = service_endpoint {
         // TEMPORARY FALLBACK: honk-box rewrites services[api] into
         // native_api with enabled defaulting true; if that conversion is
         // dropped upstream, this branch must go with it.
-        (HonkApiKind::Native, Some(ep), "config.json services[api]")
+        (
+            HonkApiKind::Native,
+            Some(ep),
+            format!("{} services[api]", label),
+        )
     } else if let Some(ep) = clash_endpoint {
         (
             HonkApiKind::Clash,
             Some(ep),
-            "config.json experimental.clash_api",
+            format!("{} experimental.clash_api", label),
         )
     } else if let Some(obj) = native_api.filter(|_| native_enabled != Some(false)) {
         (
@@ -906,15 +974,15 @@ fn sync_from_honk_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<()
             Some(honk_endpoint_from(
                 obj,
                 "listen",
-                "config.json experimental.native_api",
+                &format!("{} experimental.native_api", label),
             )?),
-            "config.json experimental.native_api",
+            format!("{} experimental.native_api", label),
         )
     } else {
         // TEMPORARY FALLBACK: no API section at all (or native_api disabled
         // with no clash_api) assumes the honk-box Native default 9080, as
         // the old .dae sync did; health checks fail visibly if it is off.
-        (HonkApiKind::Native, None, SHARED_CORE_CONFIG_NAME)
+        (HonkApiKind::Native, None, label.clone())
     };
 
     cfg.core.honk_api_kind = kind;
@@ -928,7 +996,7 @@ fn sync_from_honk_json(cfg: &mut Config, presence: &ConfigPresence) -> Result<()
             ep.listen.as_deref(),
             None,
             ep.secret.as_deref(),
-            source,
+            &source,
         )?;
     }
     Ok(())
@@ -951,17 +1019,20 @@ impl Config {
     /// Canonical `CORE_TYPE=auto` rule. Probe order:
     /// 1. `CORE_BIN` override name: `honk-box`/`honk-core`/`honk*` -> honk-box,
     ///    `sing-box*` -> sing-box. An unrecognized name falls through.
-    /// 2. `CORE_CONFIG` override ending in `.dae` -> honk-box (legacy hint,
-    ///    with migration warning). `.json` is the shared config and carries
-    ///    no core signal.
-    /// 3. Binaries in `<data_dir>/bin/`: only honk-box (or legacy honk-core)
-    ///    -> honk-box; only sing-box -> sing-box; both -> honk-box (original Rust priority;
-    ///    shell mirrors this rule; set `CORE_TYPE=sing-box` to switch).
-    /// 4. No binary but a legacy `config.dae` and no shared `config.json`
-    ///    -> honk-box (migration warning; preflight then fails visibly).
-    /// 5. Nothing found -> sing-box default, logged as a warning fallback.
-    ///
-    /// `config.json` presence never distinguishes cores: both read it.
+    /// 2. `CORE_CONFIG` override name: `honk.json` -> honk-box,
+    ///    `sing-box.json` -> sing-box, legacy `.dae` -> honk-box (migration
+    ///    warning). Legacy shared `config.json` and custom names carry no
+    ///    core signal and fall through.
+    /// 3. Binaries in `<data_dir>/bin/`: both installed -> honk-box
+    ///    (priority kept; shell mirrors this rule; set
+    ///    `CORE_TYPE=sing-box` to switch); only honk-box (or legacy
+    ///    honk-core) -> honk-box; only sing-box -> sing-box.
+    /// 4. No binary: config files decide, `honk.json` before
+    ///    `sing-box.json` (same honk-box-first priority as binaries);
+    ///    then legacy `config.dae` -> honk-box (migration warning;
+    ///    preflight then fails visibly).
+    /// 5. Nothing found (or only legacy shared `config.json`, which names
+    ///    no core) -> sing-box default, logged as a warning fallback.
     fn compute_auto_core(&self) -> AutoCoreDecision {
         let base_dir = if self.core.data_dir.is_empty() {
             "."
@@ -1008,25 +1079,56 @@ impl Config {
             }
         }
 
-        if !self.core.core_config.is_empty()
-            && is_legacy_dae_path(Path::new(&self.core.core_config))
-        {
-            return AutoCoreDecision {
-                core: ResolvedCore::Honk,
-                reason: format!(
-                    "CORE_CONFIG={} is a legacy .dae config; migrate it to the shared {}",
-                    self.core.core_config, SHARED_CORE_CONFIG_NAME
-                ),
-                warning: true,
-            };
+        if !self.core.core_config.is_empty() {
+            let conf_path = Path::new(&self.core.core_config);
+            let name = conf_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name == HONK_CONFIG_NAME {
+                return AutoCoreDecision {
+                    core: ResolvedCore::Honk,
+                    reason: format!(
+                        "CORE_CONFIG={} is the honk-box config",
+                        self.core.core_config
+                    ),
+                    warning: false,
+                };
+            }
+            if name == SINGBOX_CONFIG_NAME {
+                return AutoCoreDecision {
+                    core: ResolvedCore::SingBox,
+                    reason: format!(
+                        "CORE_CONFIG={} is the sing-box config",
+                        self.core.core_config
+                    ),
+                    warning: false,
+                };
+            }
+            if is_legacy_dae_path(conf_path) {
+                return AutoCoreDecision {
+                    core: ResolvedCore::Honk,
+                    reason: format!(
+                        "CORE_CONFIG={} is a legacy .dae config; migrate it to {}",
+                        self.core.core_config, HONK_CONFIG_NAME
+                    ),
+                    warning: true,
+                };
+            }
         }
 
         let honk_box_bin = base.join("bin").join("honk-box").exists();
         let legacy_honk_bin = base.join("bin").join("honk-core").exists();
         let sing_box_bin = base.join("bin").join("sing-box").exists();
         let honk_present = honk_box_bin || legacy_honk_bin;
+        let honk_json = base.join(HONK_CONFIG_NAME).exists();
+        let singbox_json = base.join(SINGBOX_CONFIG_NAME).exists();
+        let legacy_json = base.join(LEGACY_SHARED_CONFIG_NAME).exists();
         let legacy_dae = base.join(LEGACY_HONK_CONFIG_NAME).exists();
-        let shared_json = base.join(SHARED_CORE_CONFIG_NAME).exists();
+        // The chosen core will have to compat-read the legacy shared file
+        // (or fail on config.dae): that must be a visible warning.
+        let honk_compat = !honk_json && (legacy_json || legacy_dae);
+        let singbox_compat = !singbox_json && legacy_json;
 
         if honk_present && sing_box_bin {
             return AutoCoreDecision {
@@ -1034,7 +1136,7 @@ impl Config {
                 reason: "both sing-box and honk-box binaries installed; auto priority is \
                          honk-box (set CORE_TYPE=sing-box to use sing-box)"
                     .to_string(),
-                warning: false,
+                warning: honk_compat,
             };
         }
         if honk_present {
@@ -1046,32 +1148,66 @@ impl Config {
                 } else {
                     "only bin/honk-box installed".to_string()
                 },
-                warning: legacy_only || (legacy_dae && !shared_json),
+                warning: legacy_only || honk_compat,
             };
         }
         if sing_box_bin {
             return AutoCoreDecision {
                 core: ResolvedCore::SingBox,
                 reason: "only bin/sing-box installed".to_string(),
-                warning: legacy_dae && !shared_json,
+                warning: singbox_compat || (legacy_dae && !singbox_json && !legacy_json),
             };
         }
-        if legacy_dae && !shared_json {
+        // No binary: per-core config files decide, honk.json first.
+        if honk_json {
+            return AutoCoreDecision {
+                core: ResolvedCore::Honk,
+                reason: format!(
+                    "no core binary installed but {} found (probed before {}); \
+                     install bin/honk-box",
+                    HONK_CONFIG_NAME, SINGBOX_CONFIG_NAME
+                ),
+                warning: true,
+            };
+        }
+        if singbox_json {
+            return AutoCoreDecision {
+                core: ResolvedCore::SingBox,
+                reason: format!(
+                    "no core binary installed but {} found; install bin/sing-box",
+                    SINGBOX_CONFIG_NAME
+                ),
+                warning: true,
+            };
+        }
+        if legacy_dae && !legacy_json {
             return AutoCoreDecision {
                 core: ResolvedCore::Honk,
                 reason: format!(
                     "no core binary installed but legacy {} found; install bin/honk-box and \
-                     migrate {} to the shared {}",
-                    LEGACY_HONK_CONFIG_NAME, LEGACY_HONK_CONFIG_NAME, SHARED_CORE_CONFIG_NAME
+                     migrate {} to {}",
+                    LEGACY_HONK_CONFIG_NAME, LEGACY_HONK_CONFIG_NAME, HONK_CONFIG_NAME
                 ),
                 warning: true,
             };
         }
         AutoCoreDecision {
             core: ResolvedCore::SingBox,
-            reason: "no core binary found in bin/; falling back to sing-box \
-                     (install bin/sing-box or bin/honk-box, or set CORE_TYPE explicitly)"
-                .to_string(),
+            reason: if legacy_json {
+                format!(
+                    "no core binary found in bin/ and only legacy shared {} present, which \
+                     names no core; falling back to sing-box (install a core binary, or split \
+                     {} into {} + {} and set CORE_TYPE explicitly)",
+                    LEGACY_SHARED_CONFIG_NAME,
+                    LEGACY_SHARED_CONFIG_NAME,
+                    HONK_CONFIG_NAME,
+                    SINGBOX_CONFIG_NAME
+                )
+            } else {
+                "no core binary found in bin/; falling back to sing-box \
+                 (install bin/sing-box or bin/honk-box, or set CORE_TYPE explicitly)"
+                    .to_string()
+            },
             warning: true,
         }
     }
@@ -1131,56 +1267,137 @@ impl Config {
                 );
             }
         }
+        self.warn_legacy_layout();
         match self.resolved_core() {
-            ResolvedCore::Honk => {
-                self.warn_legacy_honk_layout();
-                sync_from_honk_json(self, presence)?;
-            }
-            ResolvedCore::SingBox => {
-                sync_from_singbox_json(self, presence)?;
-            }
+            ResolvedCore::Honk => sync_from_honk_json(self, presence)?,
+            ResolvedCore::SingBox => sync_from_singbox_json(self, presence)?,
         }
         validator::config_validate_values(self)?;
         Ok(())
     }
 
-    /// Visible migration hints for pre-rename honk layouts. Old files are
-    /// never deleted or rewritten here: they are the live-switch rollback
-    /// landing spot until the user migrates them.
-    fn warn_legacy_honk_layout(&self) {
+    /// Visible migration hints for legacy layouts (pre-rename honk binary,
+    /// legacy shared `config.json`, legacy `config.dae`). Old files are
+    /// never renamed, rewritten, or deleted here: they are the
+    /// live-switch rollback landing spot until the user migrates them.
+    /// The compat policy is: `config.json` is read as a fallback with
+    /// this warning when the per-core file is absent; `config.dae`
+    /// cannot be read at all and fails preflight with migration steps.
+    fn warn_legacy_layout(&self) {
         let base_dir = if self.core.data_dir.is_empty() {
             "."
         } else {
             &self.core.data_dir
         };
         let base = Path::new(base_dir);
-        if self.core.core_bin.is_empty() {
-            if !base.join("bin").join("honk-box").exists()
-                && base.join("bin").join("honk-core").exists()
+        let core = self.resolved_core();
+
+        if core == ResolvedCore::Honk {
+            if self.core.core_bin.is_empty() {
+                if !base.join("bin").join("honk-box").exists()
+                    && base.join("bin").join("honk-core").exists()
+                {
+                    crate::log_warn!(
+                        "honk-box: using legacy binary bin/honk-core; rename it to bin/honk-box \
+                         (honk-core is accepted only during the compat window)"
+                    );
+                }
+            } else if Path::new(&self.core.core_bin)
+                .file_name()
+                .is_some_and(|n| n == "honk-core")
             {
                 crate::log_warn!(
-                    "honk-box: using legacy binary bin/honk-core; rename it to bin/honk-box \
-                     (honk-core is accepted only during the compat window)"
+                    "honk-box: CORE_BIN={} uses legacy name honk-core; rename it to honk-box",
+                    self.core.core_bin
                 );
             }
-        } else if Path::new(&self.core.core_bin)
-            .file_name()
-            .is_some_and(|n| n == "honk-core")
-        {
-            crate::log_warn!(
-                "honk-box: CORE_BIN={} uses legacy name honk-core; rename it to honk-box",
-                self.core.core_bin
-            );
         }
-        if !shared_config_path(self).exists() && base.join(LEGACY_HONK_CONFIG_NAME).exists() {
+
+        if !self.core.core_config.is_empty() {
+            let override_path = Path::new(&self.core.core_config);
+            if is_legacy_dae_path(override_path) {
+                crate::log_warn!(
+                    "{}: CORE_CONFIG={} is a legacy .dae config and cannot be read; convert it \
+                     to sing-box-style JSON as {} (shared body + honk-box fragment), update or \
+                     unset CORE_CONFIG, and keep the .dae file as backup (left untouched)",
+                    core.display_name(),
+                    self.core.core_config,
+                    HONK_CONFIG_NAME
+                );
+            } else if is_legacy_shared_config_path(override_path) {
+                crate::log_warn!(
+                    "{}: CORE_CONFIG={} uses the legacy shared config name; it is read for \
+                     compat, but migrate by splitting it into {} (honk-box) + {} (sing-box) \
+                     and unsetting CORE_CONFIG (the old file is left untouched, never \
+                     renamed or deleted by atpd)",
+                    core.display_name(),
+                    self.core.core_config,
+                    HONK_CONFIG_NAME,
+                    SINGBOX_CONFIG_NAME
+                );
+            } else {
+                let name = override_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let other = match core {
+                    ResolvedCore::Honk => SINGBOX_CONFIG_NAME,
+                    ResolvedCore::SingBox => HONK_CONFIG_NAME,
+                };
+                if name == other {
+                    crate::log_warn!(
+                        "{}: CORE_CONFIG={} names the other core's config file; it is used \
+                         as-is for {} (unset CORE_CONFIG to use per-core {} / {})",
+                        core.display_name(),
+                        self.core.core_config,
+                        core.display_name(),
+                        HONK_CONFIG_NAME,
+                        SINGBOX_CONFIG_NAME
+                    );
+                }
+            }
+            return;
+        }
+
+        let per_core = base.join(core.conf_name());
+        let legacy_json = base.join(LEGACY_SHARED_CONFIG_NAME);
+        let legacy_dae = base.join(LEGACY_HONK_CONFIG_NAME);
+        if per_core.exists() {
+            if legacy_json.exists() {
+                crate::log_warn!(
+                    "{}: legacy shared {} also exists but {} takes precedence; {} is no \
+                     longer read and is left untouched (delete it yourself once both \
+                     per-core files are verified)",
+                    core.display_name(),
+                    LEGACY_SHARED_CONFIG_NAME,
+                    core.conf_name(),
+                    LEGACY_SHARED_CONFIG_NAME
+                );
+            }
+        } else if legacy_json.exists() {
             crate::log_warn!(
-                "honk-box: {} not found but legacy {} exists; honk-box reads the shared \
-                 sing-box-style {} only, migrate {} to {} (the old file is left untouched)",
-                SHARED_CORE_CONFIG_NAME,
+                "{}: {} not found; compat-reading legacy shared {} instead. Migrate by \
+                 splitting {} into {} (honk-box) + {} (sing-box): shared body in both, \
+                 core-specific fragment in each. The old file is left untouched, never \
+                 renamed or deleted by atpd",
+                core.display_name(),
+                core.conf_name(),
+                LEGACY_SHARED_CONFIG_NAME,
+                LEGACY_SHARED_CONFIG_NAME,
+                HONK_CONFIG_NAME,
+                SINGBOX_CONFIG_NAME
+            );
+        } else if legacy_dae.exists() {
+            crate::log_warn!(
+                "{}: {} not found but legacy {} exists; {} cannot be read (honk-box reads \
+                 JSON only). Convert {} to sing-box-style JSON as {} (shared body + \
+                 honk-box fragment); the old file is left untouched as backup",
+                core.display_name(),
+                core.conf_name(),
                 LEGACY_HONK_CONFIG_NAME,
-                SHARED_CORE_CONFIG_NAME,
                 LEGACY_HONK_CONFIG_NAME,
-                SHARED_CORE_CONFIG_NAME
+                LEGACY_HONK_CONFIG_NAME,
+                HONK_CONFIG_NAME
             );
         }
     }

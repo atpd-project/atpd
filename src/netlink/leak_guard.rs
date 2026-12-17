@@ -138,7 +138,7 @@ fn parse_single_range(s: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Inspects sing-box `config.json` content to determine the appropriate `Ipv6LeakGuard`.
+/// Inspects sing-box `sing-box.json` content to determine the appropriate `Ipv6LeakGuard`.
 pub fn ipv6_leak_guard_from_config(config_json_content: &str) -> Option<Ipv6LeakGuard> {
     let doc = crate::utils::json::parse_str(config_json_content).ok()?;
     let root = doc.as_object()?;
@@ -486,8 +486,9 @@ fn guard_for_core(
     }
 }
 
-/// Applies IPv6 leak guard for the active core (both read the shared `config.json`;
-/// honk-box keeps its fixed guard because its ebpf entry is a GlobalConfig carrier,
+/// Applies IPv6 leak guard for the active core (sing-box reads `sing-box.json`,
+/// honk-box reads `honk.json`; honk-box keeps its fixed guard because its ebpf
+/// entry is a GlobalConfig carrier,
 /// not sing-box's nested `local{}` form the JSON derivation reads).
 pub fn apply_ipv6_leak_guard_for_core(
     core: crate::config::ResolvedCore,
@@ -727,7 +728,7 @@ mod tests {
         assert!(exec_leak_guard_commands(&["true".to_string()]).is_ok());
         // Missing config means nothing to guard; unreadable/malformed keeps rules.
         assert_eq!(
-            guard_from_config_file("/nonexistent/config.json").unwrap(),
+            guard_from_config_file("/nonexistent/sing-box.json").unwrap(),
             None
         );
         assert!(guard_from_config_file("/").is_err());
@@ -736,11 +737,7 @@ mod tests {
     #[test]
     fn test_honk_ipv6_leak_guard() {
         assert_eq!(
-            guard_for_core(
-                crate::config::ResolvedCore::Honk,
-                "/nonexistent/config.json"
-            )
-            .unwrap(),
+            guard_for_core(crate::config::ResolvedCore::Honk, "/nonexistent/honk.json").unwrap(),
             None
         );
         let guard = honk_ipv6_leak_guard();

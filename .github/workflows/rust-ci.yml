@@ -355,8 +355,12 @@ jobs:
 
   # honk-box lifecycle against the release binary. Built without `ebpf`, honk-box runs its
   # datapath in mock mode, so no kernel 6.12+ is needed; the Clash API is real.
-  # The lifecycle script also feeds the shared config.json to `sing-box check`,
-  # so this lane downloads sing-box as well.
+  # The lifecycle script feeds honk.json to `honk-box check` and sing-box.json
+  # to `sing-box check` (per-core files), so this lane downloads sing-box too.
+  # Accepted red window: v0.1.0-beta.19 has no check subcommand (pre-rename
+  # .dae CLI), so this lane stays red until HONK_TAG bumps to the first
+  # honk-box rename release. That is expected and must not be masked by
+  # skipping the lane or the check.
   integration-honk-box-arm64:
     name: "Integration ARM64 (honk-box)"
     needs: [release-arm64]
@@ -409,7 +413,7 @@ jobs:
             cp target/release/honk-core ../honk-bin/honk-box
           fi
 
-      - name: Download sing-box (shared config.json check)
+      - name: Download sing-box (sing-box.json check)
         run: |
           mkdir -p /tmp/sb-arm sing-box-bin
           curl -fsSL -o /tmp/sb-arm/sing-box.tar.gz "$SINGBOX_URL" || curl -fsSL -o /tmp/sb-arm/sing-box.tar.gz "$SINGBOX_FALLBACK_URL"
@@ -446,7 +450,7 @@ jobs:
           echo "  [PASS] ARM64:"
           echo "         - Sanitizer ARM64: ASan, TSan (+ sing-box integration under ASan)"
           echo "         - Release ARM64: clippy, tests, integration test binary"
-          echo "         - Integration ARM64 (honk-box): lifecycle, Clash API, crash recovery, shared config.json dual check"
+          echo "         - Integration ARM64 (honk-box): lifecycle, Clash API, crash recovery, honk.json/sing-box.json dual check"
           echo "         - Release ARM64 (Android bionic): NDK build, 16 KB alignment"
           echo "         - Integration ARM64 (sing-box): Lifecycle, Crash Recovery, Config, Benchmark"
           echo "================================================================================"

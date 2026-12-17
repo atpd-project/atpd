@@ -1,8 +1,10 @@
 #!/bin/bash
 # atpd + honk-box lifecycle integration test (CORE_TYPE=auto detection, Clash API).
 # honk-box is built without the `ebpf` feature, so it runs its datapath in mock mode.
-# Both cores share one config.json: when a sing-box binary is passed as $3, the
-# exact same file must also pass `sing-box check` (and `honk-box check` always runs).
+# Per-core config files: honk-box reads honk.json, sing-box reads
+# sing-box.json (shared body + own fragment). When a sing-box binary is
+# passed as $3, sing-box.json must pass `sing-box check` and honk.json
+# must pass `honk-box check` -- each core is fed its own file.
 # Usage: sudo -E bash test_honk_box_lifecycle.sh <atpd> <honk-box> [sing-box]
 set -euo pipefail
 
@@ -33,12 +35,13 @@ install -m 755 "${HONK_BOX_SRC}" "${TEST_DIR}/bin/honk-box"
 EXPECTED_VERSION="$("${TEST_DIR}/bin/honk-box" --version | awk '{print $NF; exit}')"
 [ -n "${EXPECTED_VERSION}" ] || fail "cannot read honk-box version"
 
-# No atp.conf and no sing-box binary: atpd must auto-detect honk-box from
-# bin/honk-box and take the API endpoint from the shared config.json.
-# The file deliberately uses only the intersection of both cores' JSON
-# dialects, so the same config.json is valid for sing-box and honk-box.
-cat > "${TEST_DIR}/config.json" <<EOJSON
-{
+# No atp.conf and no sing-box binary in bin/: atpd must auto-detect
+# honk-box from bin/honk-box and take the API endpoint from honk.json.
+# Both per-core files are written: identical shared body, honk-box
+# fragment (experimental.clash_api) in honk.json, sing-box fragment
+# (services[api] listen+listen_port) in sing-box.json.
+write_shared_body() {
+    cat <<EOJSON
   "log": { "level": "info" },
   "inbounds": [
     {
@@ -54,7 +57,14 @@ cat > "${TEST_DIR}/config.json" <<EOJSON
     { "type": "selector", "tag": "proxy", "outbounds": ["n1"] },
     { "type": "direct", "tag": "direct" }
   ],
-  "route": { "final": "direct" },
+  "route": { "final": "direct" }
+EOJSON
+}
+{
+    echo "{"
+    write_shared_body
+    cat <<EOJSON
+  ,
   "experimental": {
     "clash_api": {
       "external_controller": "127.0.0.1:${API_PORT}",
@@ -63,17 +73,35 @@ cat > "${TEST_DIR}/config.json" <<EOJSON
   }
 }
 EOJSON
+} > "${TEST_DIR}/honk.json"
+{
+    echo "{"
+    write_shared_body
+    cat <<EOJSON
+  ,
+  "services": [
+    { "type": "api", "tag": "api-service", "listen": "127.0.0.1", "listen_port": 9092, "secret": "${SECRET}" }
+  ],
+  "experimental": {
+    "clash_api": {
+      "external_controller": "127.0.0.1:${API_PORT}",
+      "secret": "${SECRET}"
+    }
+  }
+}
+EOJSON
+} > "${TEST_DIR}/sing-box.json"
 
 cd "${TEST_DIR}"
 
-# Shared-config proof: the identical config.json must pass both cores' check.
-./bin/honk-box check -c config.json || fail "honk-box check rejected the shared config.json"
-pass "honk-box check accepts the shared config.json"
+# Dual-core check: each core is fed its own per-core file.
+./bin/honk-box check -c honk.json || fail "honk-box check rejected honk.json"
+pass "honk-box check accepts honk.json"
 if [ -n "${SINGBOX_SRC}" ]; then
-    "${SINGBOX_SRC}" check -c config.json || fail "sing-box check rejected the shared config.json"
-    pass "sing-box check accepts the same config.json"
+    "${SINGBOX_SRC}" check -c sing-box.json || fail "sing-box check rejected sing-box.json"
+    pass "sing-box check accepts sing-box.json"
 else
-    echo "[SKIP] no sing-box binary passed; dual-core check not run"
+    echo "[SKIP] no sing-box binary passed; sing-box.json check not run"
 fi
 
 api() { curl -fsS -H "Authorization: Bearer ${SECRET}" "$@" "http://127.0.0.1:${API_PORT}${API_PATH}"; }
@@ -100,13 +128,13 @@ comm_is_core() { case "$1" in honk-box|honk-core) return 0 ;; *) return 1 ;; esa
 core_still_running() { pgrep -x honk-box >/dev/null || pgrep -x honk-core >/dev/null; }
 
 ./atpd check || fail "atpd check rejected the honk-box setup"
-pass "preflight accepts bin/honk-box + shared config.json"
+pass "preflight accepts bin/honk-box + honk.json"
 
 ./atpd start
 wait_for status_ok Rule || { echo "${STATUS:-}"; fail "honk-box did not become healthy"; }
-grep -q "Clash API (Port ${API_PORT})" <<<"${STATUS}" || fail "status does not show Clash API port from config.json"
+grep -q "Clash API (Port ${API_PORT})" <<<"${STATUS}" || fail "status does not show Clash API port from honk.json"
 echo "${STATUS}"
-pass "auto-detected honk-box, port/secret from config.json, version ${EXPECTED_VERSION}"
+pass "auto-detected honk-box, port/secret from honk.json, version ${EXPECTED_VERSION}"
 
 PID="$(honk_box_pid)"
 [[ "${PID}" =~ ^[1-9][0-9]*$ ]] && comm_is_core "$(cat "/proc/${PID}/comm")" ||

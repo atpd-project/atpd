@@ -370,6 +370,8 @@ impl TestEnv {
         perms.set_mode(0o755);
         std::fs::set_permissions(&bin_path, perms).unwrap();
 
+        std::fs::write(dir.join("sing-box.json"), "{}\n").unwrap();
+
         let mut config = Config::default();
         config.core.data_dir = dir.to_string_lossy().to_string();
         config.core.run_dir = "run".to_string();
@@ -873,8 +875,8 @@ fn test_supervisor_new_honk_paths() {
     let sup = Supervisor::new(&cfg).expect("create honk supervisor");
     assert_eq!(sup.core, ResolvedCore::Honk);
     assert_eq!(sup.bin_path, "/data/adb/atp/bin/honk-box");
-    // Both cores read the same shared config.json.
-    assert_eq!(sup.conf_path, "/data/adb/atp/config.json");
+    // Per-core config file: honk-box reads honk.json.
+    assert_eq!(sup.conf_path, "/data/adb/atp/honk.json");
     assert_eq!(sup.log_path, "/data/adb/atp/honk-box.log");
     assert_eq!(sup.pid_path, "/data/adb/atp/run/honk-box.pid");
 }
@@ -897,6 +899,17 @@ fn test_supervisor_honk_legacy_bin_fallback_and_preference() {
     std::fs::write(env.dir.join("bin/honk-box"), b"").unwrap();
     let sup = Supervisor::new(&cfg).expect("honk-box supervisor");
     assert_eq!(sup.bin_path, env.dir.join("bin/honk-box").to_string_lossy());
+
+    // No honk.json but legacy shared config.json -> compat fallback path.
+    std::fs::write(env.dir.join("config.json"), "{}\n").unwrap();
+    let sup = Supervisor::new(&cfg).expect("legacy config supervisor");
+    assert_eq!(sup.conf_path, env.dir.join("config.json").to_string_lossy());
+
+    // honk.json present -> per-core file wins, legacy left untouched.
+    std::fs::write(env.dir.join("honk.json"), "{}\n").unwrap();
+    let sup = Supervisor::new(&cfg).expect("per-core config supervisor");
+    assert_eq!(sup.conf_path, env.dir.join("honk.json").to_string_lossy());
+    assert!(env.dir.join("config.json").exists());
 }
 
 #[test]
@@ -906,7 +919,7 @@ fn test_honk_service_args() {
         ResolvedCore::Honk,
         "/bin/honk-box",
         "/work",
-        "/work/config.json",
+        "/work/honk.json",
         "",
     )
     .expect("honk default args");
@@ -918,7 +931,7 @@ fn test_honk_service_args() {
             "-D",
             "/work",
             "-c",
-            "/work/config.json"
+            "/work/honk.json"
         ]
     );
 
@@ -926,8 +939,8 @@ fn test_honk_service_args() {
         ResolvedCore::Honk,
         "/bin/honk-box",
         "/work",
-        "/work/config.json",
-        "-c config.json -c honk-fragment.json",
+        "/work/honk.json",
+        "-c honk.json -c honk-fragment.json",
     )
     .expect("honk fragment args");
     assert_eq!(
@@ -938,7 +951,7 @@ fn test_honk_service_args() {
             "-D",
             "/work",
             "-c",
-            "config.json",
+            "honk.json",
             "-c",
             "honk-fragment.json"
         ]
@@ -950,7 +963,7 @@ fn test_honk_validate_config_preflight() {
     use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new("");
     let bin = env.dir.join("bin/honk-box");
-    let conf = env.dir.join("config.json");
+    let conf = env.dir.join("honk.json");
     // Mock honk-box: `check -D <work> -c <conf>` fails on a BAD marker in the
     // config, proving preflight really runs `check` (not file-exists).
     let script = "#!/bin/sh\nif [ \"$1\" = \"check\" ]; then grep -q BAD \"$5\" && exit 1; exit 0; fi\nexit 1\n";
@@ -994,7 +1007,8 @@ fn test_honk_validate_config_preflight() {
     .expect_err("check must reject BAD config");
     assert!(err.to_string().contains("honk-box check"), "{}", err);
 
-    // Legacy config.dae only: migration error, old file untouched.
+    // Legacy config.dae only: explicit migration error naming honk.json,
+    // old file untouched (config.dae cannot be compat-read).
     std::fs::remove_file(&conf).unwrap();
     std::fs::write(env.dir.join("config.dae"), "global {}\n").unwrap();
     let err = process::service_validate_config_for_core(
@@ -1006,7 +1020,39 @@ fn test_honk_validate_config_preflight() {
     )
     .expect_err("legacy dae must fail preflight");
     assert!(err.to_string().contains("migrate"), "{}", err);
+    assert!(err.to_string().contains("honk.json"), "{}", err);
     assert!(env.dir.join("config.dae").exists());
+
+    // Only the other core's file present: missing honk.json error says
+    // sing-box.json is not read by honk-box.
+    std::fs::remove_file(env.dir.join("config.dae")).unwrap();
+    let err = process::service_validate_config_for_core(
+        ResolvedCore::Honk,
+        bin.to_str().unwrap(),
+        env.dir.to_str().unwrap(),
+        conf.to_str().unwrap(),
+        "",
+    )
+    .expect_err("missing honk.json must fail preflight");
+    assert!(
+        err.to_string().contains("missing honk-box config"),
+        "{}",
+        err
+    );
+    assert!(err.to_string().contains("sing-box.json"), "{}", err);
+
+    // Legacy shared config.json as the effective path compat-passes check.
+    let legacy = env.dir.join("config.json");
+    std::fs::write(&legacy, "{}\n").unwrap();
+    assert!(process::service_validate_config_for_core(
+        ResolvedCore::Honk,
+        bin.to_str().unwrap(),
+        env.dir.to_str().unwrap(),
+        legacy.to_str().unwrap(),
+        "",
+    )
+    .is_ok());
+    assert!(legacy.exists(), "legacy file untouched");
 }
 
 #[test]
@@ -1018,7 +1064,7 @@ fn test_honk_spawn_and_validate_process() {
     let mut perms = std::fs::metadata(&bin).unwrap().permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&bin, perms).unwrap();
-    std::fs::write(env.dir.join("config.json"), "{}\n").unwrap();
+    std::fs::write(env.dir.join("honk.json"), "{}\n").unwrap();
 
     let mut cfg = env.config.clone();
     cfg.core.core_type = CoreType::Honk;

@@ -562,9 +562,14 @@ pub fn service_validate_config_for_core(
         ))
     })?;
 
-    // Legacy .dae configs cannot be read by honk-box (shared config.json
-    // only); fail preflight with the migration hint instead of feeding the
-    // file to `check` and surfacing an opaque parse error.
+    // Legacy .dae configs cannot be read by honk-box (JSON only: honk.json,
+    // or legacy shared config.json under compat read); fail preflight with
+    // the migration steps instead of feeding the file to `check` and
+    // surfacing an opaque parse error. A missing per-core file likewise
+    // fails here with the expected name, not inside the core's check.
+    // Note: the legacy config.json fallback is resolved before this point
+    // (Supervisor::new / config load), so a missing effective path here
+    // really means no readable config for this core.
     let custom_conf = service_args_custom_config_path(service_args)?;
     let effective_conf = match custom_conf.as_deref() {
         Some(p) if !p.is_empty() => p,
@@ -575,22 +580,52 @@ pub fn service_validate_config_for_core(
     } else {
         Path::new(effective_conf).to_path_buf()
     };
-    if core == ResolvedCore::Honk
-        && (effective_path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("dae"))
-            || (!effective_path.exists()
-                && !work_dir.is_empty()
-                && Path::new(work_dir)
-                    .join(crate::config::LEGACY_HONK_CONFIG_NAME)
-                    .exists()))
+    let legacy_dae_present = !work_dir.is_empty()
+        && Path::new(work_dir)
+            .join(crate::config::LEGACY_HONK_CONFIG_NAME)
+            .exists();
+    if effective_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("dae"))
+        || (core == ResolvedCore::Honk && !effective_path.exists() && legacy_dae_present)
     {
         return Err(SupervisorError::ConfigValidationFailed(format!(
-            "honk-box reads the shared sing-box-style {} only; migrate {} to {} \
-             (the legacy file is left untouched for rollback)",
-            crate::config::SHARED_CORE_CONFIG_NAME,
+            "honk-box reads JSON config only ({}; legacy shared {} is compat-read when {} \
+             is absent) and cannot read {}; migrate by converting {} to sing-box-style \
+             JSON as {} (shared body + honk-box fragment), then run atpd check (the legacy \
+             file is left untouched for rollback)",
+            crate::config::HONK_CONFIG_NAME,
+            crate::config::LEGACY_SHARED_CONFIG_NAME,
+            crate::config::HONK_CONFIG_NAME,
             crate::config::LEGACY_HONK_CONFIG_NAME,
-            crate::config::SHARED_CORE_CONFIG_NAME
+            crate::config::LEGACY_HONK_CONFIG_NAME,
+            crate::config::HONK_CONFIG_NAME
+        )));
+    }
+    if !effective_path.exists() {
+        let other = match core {
+            ResolvedCore::Honk => crate::config::SINGBOX_CONFIG_NAME,
+            ResolvedCore::SingBox => crate::config::HONK_CONFIG_NAME,
+        };
+        let other_present = !work_dir.is_empty() && Path::new(work_dir).join(other).exists();
+        return Err(SupervisorError::ConfigValidationFailed(format!(
+            "missing {} config: {} (create {} in the data dir: shared body + {} fragment{}; \
+             legacy shared {} is compat-read only when {} is absent)",
+            core.display_name(),
+            effective_path.display(),
+            core.conf_name(),
+            core.display_name(),
+            if other_present {
+                format!(
+                    "; {} exists but is the other core's file and is not read by {}",
+                    other,
+                    core.display_name()
+                )
+            } else {
+                String::new()
+            },
+            crate::config::LEGACY_SHARED_CONFIG_NAME,
+            core.conf_name()
         )));
     }
 

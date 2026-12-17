@@ -1,9 +1,9 @@
 #![cfg(test)]
 
 use crate::config::{
-    classify_reload, honk_ignored_shared_fields, load, prepare_reload, Config, ConfigError,
-    CoreType, HonkApiKind, ReloadChanges, ResolvedCore, AF_INET, AF_INET6,
-    DEFAULT_HONK_NATIVE_API_PORT,
+    classify_reload, honk_ignored_config_fields, load, prepare_reload, resolve_core_config_path,
+    Config, ConfigError, CoreConfigSource, CoreType, HonkApiKind, ReloadChanges, ResolvedCore,
+    AF_INET, AF_INET6, DEFAULT_HONK_NATIVE_API_PORT,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -413,32 +413,35 @@ fn test_config_validation_cases() {
     expect_invalid("API_HOST=localhost\n");
     expect_invalid("API_HOST=::1\n");
 
-    // DATA_DIR with invalid config.json (port: 0)
+    // DATA_DIR with invalid legacy config.json (port: 0): auto falls back
+    // to sing-box and compat-reads the legacy shared file, so it is parsed.
     let (data_dir, _dir_guard) = create_temp_dir();
-    let json_path = data_dir.join("config.json");
-    if let Err(e) = std::fs::write(&json_path, r#"{"api":{"port":0}}"#) {
-        panic!("failed to write config.json: {}", e);
+    let legacy_path = data_dir.join("config.json");
+    if let Err(e) = std::fs::write(&legacy_path, r#"{"api":{"port":0}}"#) {
+        panic!("failed to write sing-box.json: {}", e);
     }
     expect_invalid(&format!("DATA_DIR={}\n", data_dir.to_string_lossy()));
+    std::fs::remove_file(&legacy_path).expect("remove legacy config.json");
 
-    // DATA_DIR with invalid config.json (invalid IP in listen)
+    // DATA_DIR with invalid sing-box.json (invalid IP in listen)
+    let json_path = data_dir.join("sing-box.json");
     if let Err(e) = std::fs::write(
         &json_path,
         r#"{"services":[{"type":"api","listen":"192.0.2.999:9080"}]}"#,
     ) {
-        panic!("failed to write config.json: {}", e);
+        panic!("failed to write sing-box.json: {}", e);
     }
     expect_invalid(&format!("DATA_DIR={}\n", data_dir.to_string_lossy()));
 
     // Port that wraps to 80 when truncated to i32 must be rejected
     if let Err(e) = std::fs::write(&json_path, r#"{"api":{"port":4294967376}}"#) {
-        panic!("failed to write config.json: {}", e);
+        panic!("failed to write sing-box.json: {}", e);
     }
     expect_invalid(&format!("DATA_DIR={}\n", data_dir.to_string_lossy()));
 
-    // Unreadable config.json (invalid UTF-8) must be rejected, as the C loader does
+    // Unreadable sing-box.json (invalid UTF-8) must be rejected, as the C loader does
     if let Err(e) = std::fs::write(&json_path, [0xff, 0xfe]) {
-        panic!("failed to write config.json: {}", e);
+        panic!("failed to write sing-box.json: {}", e);
     }
     expect_invalid(&format!("DATA_DIR={}\n", data_dir.to_string_lossy()));
 
@@ -462,9 +465,9 @@ fn test_config_validation_cases() {
     assert_eq!(c2.api.host, "192.0.2.1");
 }
 
-// Additional test for deprecated aliases and config.json sync
+// Additional test for deprecated aliases and sing-box.json sync
 #[test]
-fn test_deprecated_aliases_and_config_json_sync() {
+fn test_deprecated_aliases_and_singbox_json_sync() {
     // Deprecated alias WORK_DIR
     let (p1, _g1) = create_temp_conf("WORK_DIR=/tmp/custom_data\n");
     let c1 = match load(&p1) {
@@ -477,9 +480,9 @@ fn test_deprecated_aliases_and_config_json_sync() {
     let (p2, _g2) = create_temp_conf("WORK_DIR=/tmp/a\nDATA_DIR=/tmp/b\n");
     assert!(load(&p2).is_err());
 
-    // config.json sync when not present in atp.conf
+    // sing-box.json sync when not present in atp.conf
     let (data_dir, _dir_guard) = create_temp_dir();
-    let json_path = data_dir.join("config.json");
+    let json_path = data_dir.join("sing-box.json");
     let json_content = r#"{
         "services": [
             {
@@ -490,7 +493,7 @@ fn test_deprecated_aliases_and_config_json_sync() {
         ]
     }"#;
     if let Err(e) = std::fs::write(&json_path, json_content) {
-        panic!("failed to write config.json: {}", e);
+        panic!("failed to write sing-box.json: {}", e);
     }
 
     let (conf_path, _conf_guard) =
@@ -503,7 +506,7 @@ fn test_deprecated_aliases_and_config_json_sync() {
     assert_eq!(cfg.api.host, "127.0.0.1");
     assert_eq!(cfg.api.secret, "my-secret-key");
 
-    // atp.conf overrides config.json
+    // atp.conf overrides sing-box.json
     let (conf_path2, _conf_guard2) = create_temp_conf(&format!(
         "DATA_DIR={}\nAPI_PORT=9292\n",
         data_dir.to_string_lossy()
@@ -578,16 +581,16 @@ fn test_per_core_args_and_env_selection() {
     let base_conf = "\
 SERVICE_ARGS=\"-c fallback.json\"
 SERVICE_ENV=\"FALLBACK=1\"
-SINGBOX_ARGS=\"-c config.json -c ebpf-inbound.json\"
+SINGBOX_ARGS=\"-c sing-box.json -c ebpf-inbound.json\"
 SINGBOX_ENV=\"SB=1\"
-HONK_ARGS=\"-c config.json -c honk-fragment.json\"
+HONK_ARGS=\"-c honk.json -c honk-fragment.json\"
 HONK_ENV=\"HONK_RUNTIME_DIR=run/honk_rt\"
 ";
     let (sb_path, _g1) = create_temp_conf(&format!("CORE_TYPE=sing-box\n{}", base_conf));
     let sb_cfg = load(&sb_path).expect("load sing-box per-core");
     assert_eq!(
         sb_cfg.effective_service_args(),
-        "-c config.json -c ebpf-inbound.json"
+        "-c sing-box.json -c ebpf-inbound.json"
     );
     assert_eq!(sb_cfg.effective_service_env(), "SB=1");
 
@@ -595,7 +598,7 @@ HONK_ENV=\"HONK_RUNTIME_DIR=run/honk_rt\"
     let honk_cfg = load(&honk_path).expect("load honk per-core");
     assert_eq!(
         honk_cfg.effective_service_args(),
-        "-c config.json -c honk-fragment.json"
+        "-c honk.json -c honk-fragment.json"
     );
     assert_eq!(
         honk_cfg.effective_service_env(),
@@ -610,7 +613,7 @@ HONK_ENV=\"HONK_RUNTIME_DIR=run/honk_rt\"
 
     // Changing active core's args/env triggers CORE_RESTART.
     let mut sb_changed = sb_cfg.clone();
-    sb_changed.service.singbox_args = "-c config.json".to_string();
+    sb_changed.service.singbox_args = "-c sing-box.json".to_string();
     let restart = classify_reload(&sb_cfg, &sb_changed);
     assert!(restart.contains(ReloadChanges::CORE_RESTART));
 
@@ -655,10 +658,21 @@ fn test_core_auto_detection() {
     let cfg_empty = load(&conf_path).expect("empty dir load");
     assert_eq!(cfg_empty.resolved_core(), ResolvedCore::SingBox);
 
-    // 2. Shared config.json alone carries no core signal -> SingBox fallback.
+    // 2. Legacy shared config.json alone carries no core signal ->
+    //    SingBox fallback (compat-read, with a migration warning).
     std::fs::write(dir.join("config.json"), "{}\n").expect("write config.json");
     let cfg_json_only = load(&conf_path).expect("json only load");
     assert_eq!(cfg_json_only.resolved_core(), ResolvedCore::SingBox);
+    std::fs::remove_file(dir.join("config.json")).expect("remove legacy config.json");
+
+    // 2b. No binary: per-core config files decide, honk.json probed
+    //     before sing-box.json (honk-box-first, like binaries).
+    std::fs::write(dir.join("sing-box.json"), "{}\n").expect("write sing-box.json");
+    let cfg_sb_json = load(&conf_path).expect("sing-box.json only load");
+    assert_eq!(cfg_sb_json.resolved_core(), ResolvedCore::SingBox);
+    std::fs::write(dir.join("honk.json"), "{}\n").expect("write honk.json");
+    let cfg_both_json = load(&conf_path).expect("both config files load");
+    assert_eq!(cfg_both_json.resolved_core(), ResolvedCore::Honk);
 
     // 3. Only bin/honk-box -> Honk.
     std::fs::write(bin_dir.join("honk-box"), b"").expect("touch honk-box");
@@ -686,13 +700,13 @@ fn test_core_auto_detection() {
     let (legacy_dir, _lg) = create_temp_dir();
     std::fs::create_dir_all(legacy_dir.join("bin")).expect("mkdir legacy bin");
     std::fs::write(legacy_dir.join("bin/honk-core"), b"").expect("touch honk-core");
-    std::fs::write(legacy_dir.join("config.json"), "{}\n").expect("write config.json");
+    std::fs::write(legacy_dir.join("honk.json"), "{}\n").expect("write honk.json");
     let (legacy_conf, _lc) =
         create_temp_conf(&format!("DATA_DIR={}\n", legacy_dir.to_string_lossy()));
     let cfg_legacy = load(&legacy_conf).expect("legacy bin load");
     assert_eq!(cfg_legacy.resolved_core(), ResolvedCore::Honk);
 
-    // 7. Legacy config.dae alone (no binary, no config.json) -> Honk with a
+    // 7. Legacy config.dae alone (no binary, no honk.json) -> Honk with a
     //    migration warning, not a silent sing-box fallback.
     let (dae_dir, _dg) = create_temp_dir();
     std::fs::write(dae_dir.join("config.dae"), "global {}\n").expect("write config.dae");
@@ -726,6 +740,92 @@ fn test_core_auto_detection() {
     ));
     let cfg_dae_ovr = load(&dae_ovr_conf).expect("CORE_CONFIG dae load");
     assert_eq!(cfg_dae_ovr.resolved_core(), ResolvedCore::Honk);
+
+    // 10. CORE_CONFIG naming a per-core file selects that core, even with
+    //     both binaries installed (override name beats the bin/ probe).
+    for (conf_name, expected) in [
+        ("honk.json", ResolvedCore::Honk),
+        ("sing-box.json", ResolvedCore::SingBox),
+    ] {
+        let (ovr_conf, _oc) = create_temp_conf(&format!(
+            "DATA_DIR={}\nCORE_CONFIG={}\n",
+            dir.to_string_lossy(),
+            dir.join(conf_name).to_string_lossy()
+        ));
+        let cfg_ovr = load(&ovr_conf).expect("CORE_CONFIG per-core load");
+        assert_eq!(
+            cfg_ovr.resolved_core(),
+            expected,
+            "CORE_CONFIG={}",
+            conf_name
+        );
+    }
+}
+
+#[test]
+fn test_legacy_shared_config_compat_read() {
+    // Policy: legacy shared config.json is compat-read (with a visible
+    // warning, asserted via source resolution) when the per-core file is
+    // absent; it is never renamed or deleted. config.dae is not read.
+    let (dir, _guard) = create_temp_dir();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"services":[{"type":"api","listen":"127.0.0.1","listen_port":9181,"secret":"sb"}],
+            "experimental":{"clash_api":{"external_controller":"127.0.0.1:9182","secret":"hk"}}}"#,
+    )
+    .expect("write legacy config.json");
+
+    // Resolution reports the legacy fallback for both cores.
+    for core in [ResolvedCore::Honk, ResolvedCore::SingBox] {
+        let (path, source) = resolve_core_config_path(&dir.to_string_lossy(), "", core);
+        assert_eq!(path, dir.join("config.json"));
+        assert_eq!(source, CoreConfigSource::LegacyShared);
+    }
+
+    // honk-box compat-reads it (clash_api fragment) ...
+    let (honk_conf, _hc) = create_temp_conf(&format!(
+        "DATA_DIR={}\nCORE_TYPE=honk-box\n",
+        dir.to_string_lossy()
+    ));
+    let honk_cfg = load(&honk_conf).expect("honk legacy compat load");
+    assert_eq!(honk_cfg.api.port, 9182);
+    assert_eq!(honk_cfg.api.secret, "hk");
+
+    // ... and sing-box compat-reads the same file (services[api]).
+    let (sb_conf, _sc) = create_temp_conf(&format!(
+        "DATA_DIR={}\nCORE_TYPE=sing-box\n",
+        dir.to_string_lossy()
+    ));
+    let sb_cfg = load(&sb_conf).expect("sing-box legacy compat load");
+    assert_eq!(sb_cfg.api.port, 9181);
+    assert_eq!(sb_cfg.api.secret, "sb");
+
+    // The legacy file is left exactly where it was.
+    assert!(dir.join("config.json").exists());
+    assert!(!dir.join("honk.json").exists());
+    assert!(!dir.join("sing-box.json").exists());
+
+    // Per-core file wins over the legacy file once it exists.
+    std::fs::write(
+        dir.join("honk.json"),
+        r#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9183","secret":"new"}}}"#,
+    )
+    .expect("write honk.json");
+    let (path, source) = resolve_core_config_path(&dir.to_string_lossy(), "", ResolvedCore::Honk);
+    assert_eq!(path, dir.join("honk.json"));
+    assert_eq!(source, CoreConfigSource::PerCore);
+    let honk_cfg2 = load(&honk_conf).expect("honk per-core load");
+    assert_eq!(honk_cfg2.api.port, 9183);
+    assert!(dir.join("config.json").exists(), "legacy file untouched");
+
+    // Explicit CORE_CONFIG=config.json is also compat-read.
+    let (ovr_conf, _oc) = create_temp_conf(&format!(
+        "DATA_DIR={}\nCORE_TYPE=sing-box\nCORE_CONFIG={}\n",
+        dir.to_string_lossy(),
+        dir.join("config.json").to_string_lossy()
+    ));
+    let ovr_cfg = load(&ovr_conf).expect("CORE_CONFIG legacy load");
+    assert_eq!(ovr_cfg.api.port, 9181);
 }
 
 #[test]
@@ -740,10 +840,10 @@ fn test_core_auto_latched_and_reload_detects_resolved_core_change() {
     let current = load(&conf_path).expect("initial auto load");
     assert_eq!(current.resolved_core(), ResolvedCore::SingBox);
 
-    // Stage bin/honk-box + shared config.json while the daemon is running.
+    // Stage bin/honk-box + honk.json while the daemon is running.
     std::fs::create_dir_all(dir.join("bin")).expect("mkdir bin");
     std::fs::write(dir.join("bin/honk-box"), b"").expect("touch honk-box");
-    std::fs::write(dir.join("config.json"), "{}\n").expect("write config.json");
+    std::fs::write(dir.join("honk.json"), "{}\n").expect("write honk.json");
 
     // Latched config stays SingBox; candidate reload sees Honk.
     assert_eq!(current.resolved_core(), ResolvedCore::SingBox);
@@ -762,10 +862,10 @@ fn test_load_optional_missing_atp_conf_syncs_honk_json() {
     std::fs::create_dir_all(dir.join("bin")).expect("mkdir bin");
     std::fs::write(dir.join("bin/honk-box"), b"").expect("touch honk-box");
     std::fs::write(
-        dir.join("config.json"),
+        dir.join("honk.json"),
         r#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9190","secret":"s"}}}"#,
     )
-    .expect("write config.json");
+    .expect("write honk.json");
 
     let missing_conf = dir.join("atp.conf");
     let cfg =
@@ -777,7 +877,7 @@ fn test_load_optional_missing_atp_conf_syncs_honk_json() {
 }
 
 fn honk_json_cfg(dir: &std::path::Path, json: &str) -> Config {
-    std::fs::write(dir.join("config.json"), json).expect("write config.json");
+    std::fs::write(dir.join("honk.json"), json).expect("write honk.json");
     let (conf_path, _cg) = create_temp_conf(&format!(
         "DATA_DIR={}\nCORE_TYPE=honk-box\n",
         dir.to_string_lossy()
@@ -798,7 +898,7 @@ fn test_honk_json_clash_api_sync_and_overrides() {
     assert_eq!(cfg.api.port, 9190);
     assert_eq!(cfg.api.secret, "honk-sec");
 
-    // atp.conf API_* overrides the shared JSON.
+    // atp.conf API_* overrides honk.json.
     let (conf_override, _og) = create_temp_conf(&format!(
         "DATA_DIR={}\nCORE_TYPE=honk-box\nAPI_PORT=9292\nAPI_SECRET=override\n",
         dir.to_string_lossy()
@@ -861,7 +961,7 @@ fn test_honk_json_services_api_forms() {
     assert_eq!(cfg.api.port, 9530);
     assert_eq!(cfg.api.secret, "svc-sec");
 
-    // sing-box-form services[api] (listen + listen_port) in the shared file
+    // sing-box-form services[api] (listen + listen_port) in honk.json
     // is NOT a honk-box endpoint; clash_api is used instead.
     let cfg = honk_json_cfg(
         &dir,
@@ -872,12 +972,18 @@ fn test_honk_json_services_api_forms() {
     assert_eq!(cfg.api.port, 9090);
     assert_eq!(cfg.api.secret, "cls");
 
-    // The same shared file under sing-box syncs the services[api] endpoint.
+    // The sing-box fragment lives in sing-box.json: same body, services[api]
+    // in sing-box form. sing-box syncs that endpoint from its own file.
+    std::fs::write(
+        dir.join("sing-box.json"),
+        r#"{"services":[{"type":"api","listen":"127.0.0.1","listen_port":9080,"secret":"sb"}]}"#,
+    )
+    .expect("write sing-box.json");
     let (sb_conf, _sg) = create_temp_conf(&format!(
         "DATA_DIR={}\nCORE_TYPE=sing-box\n",
         dir.to_string_lossy()
     ));
-    let sb_cfg = load(&sb_conf).expect("sing-box shared sync");
+    let sb_cfg = load(&sb_conf).expect("sing-box.json sync");
     assert_eq!(sb_cfg.api.port, 9080);
     assert_eq!(sb_cfg.api.secret, "sb");
 }
@@ -900,10 +1006,10 @@ fn test_honk_json_wildcard_and_ipv6() {
     assert_eq!(cfg.api.port, 9096);
 
     std::fs::write(
-        dir.join("config.json"),
+        dir.join("honk.json"),
         r#"{"experimental":{"clash_api":{"external_controller":"[::1]:9090"}}}"#,
     )
-    .expect("write ipv6 config.json");
+    .expect("write ipv6 honk.json");
     let (conf_path, _cg) = create_temp_conf(&format!(
         "DATA_DIR={}\nCORE_TYPE=honk-box\n",
         dir.to_string_lossy()
@@ -912,7 +1018,7 @@ fn test_honk_json_wildcard_and_ipv6() {
 }
 
 #[test]
-fn test_honk_ignored_shared_fields_whitelist() {
+fn test_honk_ignored_config_fields_whitelist() {
     let doc = crate::utils::json::parse_str(
         r#"{
           "ntp":{"enabled":true},
@@ -926,8 +1032,8 @@ fn test_honk_ignored_shared_fields_whitelist() {
           "services":[{"type":"api","listen":"127.0.0.1","listen_port":9080}]
         }"#,
     )
-    .expect("parse shared json");
-    let ignored = honk_ignored_shared_fields(doc.as_object().unwrap());
+    .expect("parse honk.json");
+    let ignored = honk_ignored_config_fields(doc.as_object().unwrap());
     for expected in [
         "ntp",
         "certificate",
@@ -949,10 +1055,10 @@ fn test_honk_ignored_shared_fields_whitelist() {
         );
     }
 
-    // Intersection-subset config produces no warning fields.
+    // A honk.json without sing-box-only fields produces no warning fields.
     let clean = crate::utils::json::parse_str(
         r#"{"log":{"level":"info"},"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"}}}"#,
     )
     .expect("parse clean json");
-    assert!(honk_ignored_shared_fields(clean.as_object().unwrap()).is_empty());
+    assert!(honk_ignored_config_fields(clean.as_object().unwrap()).is_empty());
 }

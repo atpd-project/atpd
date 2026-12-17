@@ -1311,7 +1311,7 @@ mod tests {
             .runtime_state_transition(RuntimeState::Running)
             .expect("running");
 
-        // Switch to honk-box when bin/honk-box and config.json are missing -> prevalidation must fail
+        // Switch to honk-box when bin/honk-box and honk.json are missing -> prevalidation must fail
         // cleanly without changing active config or supervisor core.
         fs::write(
             &cfg_path,
@@ -1402,16 +1402,25 @@ mod tests {
         let (honk_port, honk_stop, honk_srv) =
             spawn_mock_api_server(br#"{"version":"honk 0.1.0"}"#, "application/json");
 
-        // One shared config.json both cores read: sing-box services[api]
-        // (listen + listen_port) plus honk-box experimental.clash_api.
+        // Per-core config files, shared body + own fragment: sing-box.json
+        // carries services[api] (listen + listen_port), honk.json carries
+        // experimental.clash_api.
         fs::write(
-            dir.join("config.json"),
+            dir.join("sing-box.json"),
             format!(
-                "{{\"services\":[{{\"type\":\"api\",\"listen\":\"127.0.0.1\",\"listen_port\":{}}}],\"experimental\":{{\"clash_api\":{{\"external_controller\":\"127.0.0.1:{}\"}}}}}}\n",
-                sb_port, honk_port
+                "{{\"services\":[{{\"type\":\"api\",\"listen\":\"127.0.0.1\",\"listen_port\":{}}}] }}\n",
+                sb_port
             ),
         )
-        .expect("write shared config.json");
+        .expect("write sing-box.json");
+        fs::write(
+            dir.join("honk.json"),
+            format!(
+                "{{\"experimental\":{{\"clash_api\":{{\"external_controller\":\"127.0.0.1:{}\"}}}}}}\n",
+                honk_port
+            ),
+        )
+        .expect("write honk.json");
 
         let fail_sb_run = dir.join("fail_sb_run");
         let cfg_path = dir.join("atp.conf");

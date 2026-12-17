@@ -152,11 +152,13 @@ impl Supervisor {
                 _ => primary,
             }
         };
-        let conf_path = if !cfg.core.core_config.is_empty() {
-            cfg.core.core_config.clone()
-        } else {
-            format!("{}/{}", base_dir, spec.conf_name)
-        };
+        // Per-core config file (honk.json / sing-box.json), with the
+        // legacy shared config.json compat fallback when the per-core
+        // file is absent. Config load already logged the migration
+        // warning for the fallback; the old file is never touched.
+        let (conf_path_buf, _conf_source) =
+            crate::config::resolve_core_config_path(base_dir, &cfg.core.core_config, core);
+        let conf_path = conf_path_buf.to_string_lossy().into_owned();
         let log_path = if !cfg.core.core_log_file.is_empty() {
             cfg.core.core_log_file.clone()
         } else {

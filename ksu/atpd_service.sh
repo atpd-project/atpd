@@ -1,29 +1,34 @@
 #!/system/bin/sh
 # ATPd dual-core (sing-box + honk-box) boot/control entry for KernelSU, Magisk, and APatch.
 #
-# Core layout (shared-config contract):
+# Core layout (per-core config contract):
 #   bin/honk-box   honk-box binary (legacy name bin/honk-core still recognized,
 #                  with a warning; honk-box wins when both exist)
 #   bin/sing-box   sing-box binary
-#   config.json    ONE sing-box-style config shared by both cores
-#   config.dae     legacy honk config: no longer read, migration hint only;
-#                  never deleted by these scripts (rollback/backup)
+#   honk.json      honk-box config: shared body + honk-box fragment
+#   sing-box.json  sing-box config: same shared body + sing-box fragment
+#   config.json    legacy shared config: compat-read with a visible
+#                  migration warning only when the active core's own file
+#                  is absent; never renamed/deleted by these scripts
+#   config.dae     legacy honk config: cannot be read (JSON only), fails
+#                  with migration steps; never deleted (rollback/backup)
 #   run/honk-box.pid / run/honk.pid   honk-box pid file (new / legacy name,
 #                  both recognized; comm honk-box and honk-core both accepted)
 #
 # CORE_TYPE values: "honk-box" (canonical), "honk" (legacy alias), "sing-box",
 # "auto".
 #
-# Auto rule (must match Rust compute_auto_core; detection is by binary only,
-# because both cores share config.json):
-#   honk present  = bin/honk-box or bin/honk-core exists
-#                   (CORE_BIN override, when set, replaces the bin/ probe and
-#                   is judged by basename: *honk* counts as honk-box)
-#   auto          = honk-box if honk present, else sing-box
-# i.e. with both binaries installed auto picks honk-box (the Rust priority;
-# the old shell rule picked sing-box in that case and waited on the wrong
-# PID). Pin CORE_TYPE="sing-box" to force sing-box. Falling back to sing-box
-# under auto is always logged (boot.log + stderr), never silent.
+# Auto rule (must match Rust compute_auto_core):
+#   1. CORE_BIN override basename: *honk* -> honk-box, *sing-box* -> sing-box
+#   2. CORE_CONFIG override basename: honk.json -> honk-box,
+#      sing-box.json -> sing-box, *.dae -> honk-box (migration warning);
+#      legacy config.json / custom names carry no signal
+#   3. Binaries: both installed -> honk-box (priority kept); only honk
+#      (bin/honk-box or bin/honk-core) -> honk-box; only sing-box -> sing-box
+#   4. No binary: honk.json probed before sing-box.json (honk-box first,
+#      like binaries); then legacy config.dae -> honk-box
+#   5. Otherwise sing-box fallback, always logged (boot.log + stderr).
+# Pin CORE_TYPE="sing-box" to force sing-box.
 
 ATP_ROOT="${ATP_ROOT:-/data/adb/atp}"
 ATPD="${ATP_ROOT}/atpd"
@@ -31,7 +36,9 @@ SING_BOX="${ATP_ROOT}/bin/sing-box"
 HONK_BOX="${ATP_ROOT}/bin/honk-box"
 HONK_CORE_LEGACY="${ATP_ROOT}/bin/honk-core"
 ATP_CONF="${ATP_ROOT}/atp.conf"
-SHARED_CONF="${ATP_ROOT}/config.json"
+HONK_CONF="${ATP_ROOT}/honk.json"
+SINGBOX_CONF="${ATP_ROOT}/sing-box.json"
+LEGACY_SHARED_CONF="${ATP_ROOT}/config.json"
 LEGACY_DAE_CONF="${ATP_ROOT}/config.dae"
 RUN_DIR="${ATP_ROOT}/run"
 ATPD_PID_FILE="${RUN_DIR}/atpd.pid"
@@ -97,25 +104,66 @@ resolve_core() {
             ACTIVE_CORE="sing-box"
             ;;
         auto|AUTO|'')
-            honk_present=0
+            ACTIVE_CORE=""
+            # 1. CORE_BIN override name.
             if [ -n "${CORE_BIN_OVERRIDE}" ]; then
                 case "${CORE_BIN_OVERRIDE##*/}" in
-                    *honk*|*HONK*) honk_present=1 ;;
+                    *honk*|*HONK*)
+                        ACTIVE_CORE="honk-box"
+                        case "${CORE_BIN_OVERRIDE##*/}" in
+                            *honk-core*) warn "CORE_TYPE=auto: CORE_BIN uses legacy name honk-core; rename it to honk-box." ;;
+                        esac
+                        ;;
+                    *sing-box*|*SING-BOX*)
+                        ACTIVE_CORE="sing-box"
+                        ;;
                 esac
-            elif [ -e "${HONK_BOX}" ] || [ -e "${HONK_CORE_LEGACY}" ]; then
-                honk_present=1
             fi
-            if [ "${honk_present}" = "1" ]; then
-                ACTIVE_CORE="honk-box"
-                write_log "CORE_TYPE=auto resolved to honk-box (honk binary present)"
-            else
+            # 2. CORE_CONFIG override name.
+            if [ -z "${ACTIVE_CORE}" ] && [ -n "${CORE_CONFIG_OVERRIDE}" ]; then
+                case "${CORE_CONFIG_OVERRIDE##*/}" in
+                    honk.json) ACTIVE_CORE="honk-box" ;;
+                    sing-box.json) ACTIVE_CORE="sing-box" ;;
+                    *.dae|*.DAE)
+                        ACTIVE_CORE="honk-box"
+                        warn "CORE_TYPE=auto: CORE_CONFIG=${CORE_CONFIG_OVERRIDE} is a legacy .dae config; migrate it to honk.json."
+                        ;;
+                esac
+            fi
+            # 3. Binaries: both installed -> honk-box priority.
+            if [ -z "${ACTIVE_CORE}" ]; then
+                if [ -e "${HONK_BOX}" ] || [ -e "${HONK_CORE_LEGACY}" ]; then
+                    ACTIVE_CORE="honk-box"
+                    if [ -e "${SING_BOX}" ]; then
+                        write_log "CORE_TYPE=auto resolved to honk-box (both binaries installed; honk-box priority)"
+                    else
+                        write_log "CORE_TYPE=auto resolved to honk-box (honk binary present)"
+                    fi
+                elif [ -e "${SING_BOX}" ]; then
+                    ACTIVE_CORE="sing-box"
+                    write_log "CORE_TYPE=auto resolved to sing-box (only bin/sing-box installed)"
+                fi
+            fi
+            # 4. No binary: config files decide, honk.json first.
+            if [ -z "${ACTIVE_CORE}" ]; then
+                if [ -e "${HONK_CONF}" ]; then
+                    ACTIVE_CORE="honk-box"
+                    warn "CORE_TYPE=auto: no core binary installed but honk.json found (probed before sing-box.json); install bin/honk-box."
+                elif [ -e "${SINGBOX_CONF}" ]; then
+                    ACTIVE_CORE="sing-box"
+                    warn "CORE_TYPE=auto: no core binary installed but sing-box.json found; install bin/sing-box."
+                elif [ -e "${LEGACY_DAE_CONF}" ] && [ ! -e "${LEGACY_SHARED_CONF}" ]; then
+                    ACTIVE_CORE="honk-box"
+                    warn "CORE_TYPE=auto: legacy config.dae found but no core binary; install bin/honk-box and migrate config.dae to honk.json (config.dae is left untouched)."
+                fi
+            fi
+            # 5. Fallback, never silent.
+            if [ -z "${ACTIVE_CORE}" ]; then
                 ACTIVE_CORE="sing-box"
-                if [ -n "${CORE_BIN_OVERRIDE}" ]; then
-                    warn "CORE_TYPE=auto: CORE_BIN override (${CORE_BIN_OVERRIDE}) does not name a honk binary; falling back to sing-box."
-                elif [ -e "${LEGACY_DAE_CONF}" ]; then
-                    warn "CORE_TYPE=auto: legacy config.dae found but no honk-box/honk-core binary; falling back to sing-box. Migrate config.dae to the shared config.json and place the core at bin/honk-box (config.dae is left untouched)."
+                if [ -e "${LEGACY_SHARED_CONF}" ]; then
+                    warn "CORE_TYPE=auto: no core binary found and only legacy shared config.json present, which names no core; falling back to sing-box. Split config.json into honk.json + sing-box.json and install a core binary."
                 else
-                    warn "CORE_TYPE=auto: no honk-box/honk-core binary found; falling back to sing-box."
+                    warn "CORE_TYPE=auto: no core binary found; falling back to sing-box."
                 fi
             fi
             ;;
@@ -155,7 +203,33 @@ resolve_core() {
         warn "using legacy binary name ${EFF_CORE_BIN}; rename/replace it with bin/honk-box (old file is left untouched)."
     fi
 
-    EFF_CORE_CONF="$(resolve_path "${CORE_CONFIG_OVERRIDE:-config.json}")"
+    # Effective config: CORE_CONFIG override, else the active core's own
+    # file, else legacy shared config.json (compat read, warned). When
+    # nothing exists the per-core path is kept so errors name it.
+    if [ "${ACTIVE_CORE}" = "honk-box" ]; then
+        per_core_conf="${HONK_CONF}"; per_core_name="honk.json"; other_name="sing-box.json"
+    else
+        per_core_conf="${SINGBOX_CONF}"; per_core_name="sing-box.json"; other_name="honk.json"
+    fi
+    if [ -n "${CORE_CONFIG_OVERRIDE}" ]; then
+        EFF_CORE_CONF="$(resolve_path "${CORE_CONFIG_OVERRIDE}")"
+        case "${EFF_CORE_CONF##*/}" in
+            config.json)
+                warn "CORE_CONFIG=${EFF_CORE_CONF} uses the legacy shared config name; it is read for compat, but migrate by splitting it into honk.json + sing-box.json and unsetting CORE_CONFIG (old file left untouched)." ;;
+            "${other_name}")
+                warn "CORE_CONFIG=${EFF_CORE_CONF} names the other core's config file; it is used as-is for ${ACTIVE_CORE} (unset CORE_CONFIG to use per-core honk.json / sing-box.json)." ;;
+        esac
+    elif [ -r "${per_core_conf}" ]; then
+        EFF_CORE_CONF="${per_core_conf}"
+        if [ -e "${LEGACY_SHARED_CONF}" ]; then
+            warn "legacy shared config.json also exists but ${per_core_name} takes precedence; config.json is no longer read and is left untouched."
+        fi
+    elif [ -r "${LEGACY_SHARED_CONF}" ]; then
+        EFF_CORE_CONF="${LEGACY_SHARED_CONF}"
+        warn "${per_core_name} not found; compat-reading legacy shared config.json for ${ACTIVE_CORE} instead. Migrate by splitting config.json into honk.json + sing-box.json (shared body in both, core fragment in each); old file left untouched, never renamed or deleted."
+    else
+        EFF_CORE_CONF="${per_core_conf}"
+    fi
     CORE_PROC="${ACTIVE_CORE}"
 }
 
@@ -216,15 +290,22 @@ check_layout() {
     fi
     case "${EFF_CORE_CONF}" in
         *.dae|*.DAE)
-            fail "CORE_CONFIG points at legacy ${EFF_CORE_CONF}: config.dae is no longer read. Migrate it to the shared sing-box-style config.json (both cores read it), update CORE_CONFIG, and keep the .dae file as backup."
+            fail "CORE_CONFIG points at legacy ${EFF_CORE_CONF}: config.dae cannot be read (honk-box reads JSON only: honk.json, or legacy config.json under compat read). Convert config.dae to sing-box-style JSON as ${HONK_CONF} (shared body + honk-box fragment), update or unset CORE_CONFIG, and keep the .dae file as backup (left untouched)."
             return 1
             ;;
     esac
     if [ ! -r "${EFF_CORE_CONF}" ]; then
-        if [ -e "${LEGACY_DAE_CONF}" ]; then
-            fail "missing shared config: ${EFF_CORE_CONF}. Legacy config.dae is no longer read: migrate it to sing-box-style config.json (shared by honk-box and sing-box); config.dae is left untouched as backup."
+        if [ "${ACTIVE_CORE}" = "honk-box" ]; then
+            per_core_name="honk.json"; other_name="sing-box.json"; other_conf="${SINGBOX_CONF}"
         else
-            fail "missing configuration: ${EFF_CORE_CONF}"
+            per_core_name="sing-box.json"; other_name="honk.json"; other_conf="${HONK_CONF}"
+        fi
+        if [ "${ACTIVE_CORE}" = "honk-box" ] && [ -e "${LEGACY_DAE_CONF}" ]; then
+            fail "missing honk-box config: ${EFF_CORE_CONF}. Legacy config.dae cannot be read: convert it to sing-box-style JSON as ${HONK_CONF} (shared body + honk-box fragment), then retry; config.dae is left untouched as backup."
+        elif [ -e "${other_conf}" ]; then
+            fail "missing ${ACTIVE_CORE} config: ${EFF_CORE_CONF}. ${other_name} exists but is the other core's file and is not read by ${ACTIVE_CORE}; create ${per_core_name} (shared body + ${ACTIVE_CORE} fragment)."
+        else
+            fail "missing configuration: ${EFF_CORE_CONF} (create ${per_core_name} in ${ATP_ROOT}: shared body + ${ACTIVE_CORE} fragment; legacy config.json is compat-read only when ${per_core_name} is absent)"
         fi
         return 1
     fi
